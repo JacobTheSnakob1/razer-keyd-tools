@@ -1,0 +1,79 @@
+# razer-keyd-tools
+
+A friendly desktop app for remapping a **Razer Tartarus Pro** keypad (and the buttons of a Razer mouse) on Linux with [keyd](https://github.com/rvaiya/keyd), plus a small DPI tool for Razer mice through [OpenRazer](https://openrazer.github.io/).
+
+It's meant for people who don't want to edit config files by hand: click a key on a picture of your keypad, choose what it should do from plain-English options, and press **Save & Apply**.
+
+> Not affiliated with or endorsed by Razer Inc. "Razer", "Tartarus" and "Basilisk" are Razer's trademarks and are used here only to say which devices the tools work with.
+
+## What's included
+
+| File | What it is |
+|---|---|
+| `keyd-gui.py` | The app (installed as `keyd-gui`). PyQt6. |
+| `razer-dpi` | Command-line DPI stepper: `razer-dpi up`, `razer-dpi down`, `razer-dpi --version`. Shows a small popup with the new DPI. |
+| `install.sh` / `uninstall.sh` | Install, update or remove. Your keyd config and DPI steps are never touched. |
+| `keyd-gui.desktop` | App-menu entry. |
+| `mascot.png` | Background picture for the app's optional "Miki" theme. |
+
+## Features
+
+**Bindings page**
+- A drawing of the Tartarus Pro with one tab per layer (NORMAL, HYPERSHIFT, ...). Remapped keys light up and show what they do. Click a key to edit it, right-click to clear it, hover for a summary.
+- **Teach it my keys**: press each pictured key once so the drawing matches what your keypad really sends.
+- A step-by-step remap editor: "Which key?" (with a Capture button) and "What should it do?" (press a key or shortcut, act as Ctrl/Shift/Alt/Meta, hold for a layer, tap/hold, toggle, macro, or raw keyd text). Each choice is shown in plain English, with a preview of the config line it will write.
+- A Hypershift wizard, a device list for the `[ids]` section, a live key monitor and keyd service controls.
+- **Save & Apply** checks the config with `keyd check`, writes it with a polkit password prompt, keeps a `.bak` copy and reloads keyd.
+
+**Mouse DPI page**
+- A picture of the mouse showing what the DPI up/down and clutch buttons do. Click them to use them, or to change what the clutch does.
+- The current DPI, Slower/Faster buttons, and a slider to try any speed.
+- Your DPI steps shown as cards: click one to switch to it, type to change it, add or remove steps. They are saved instantly and shared with `razer-dpi`.
+
+**Capturing keys while keyd is running.** keyd takes exclusive control of the devices it remaps, so no other program can see their real key presses. When you Capture or Teach, the app pauses keyd for a moment (you'll see an orange bar) and starts it again as soon as you finish, cancel or close the app, or after 15 minutes at the latest.
+
+## Requirements
+
+- Linux with **keyd**, **python-pyqt6** and **polkit** (`pkexec`)
+- For the DPI features: the **OpenRazer** daemon and its Python bindings (`python-openrazer`)
+- `notify-send` (optional) for the `razer-dpi` popup
+
+On Arch-based systems:
+
+```
+sudo pacman -S --needed keyd python-pyqt6 polkit
+```
+
+`openrazer-daemon` and `python-openrazer` are packaged in the AUR. Add yourself to the `openrazer` group and reboot.
+
+## Install
+
+```
+git clone https://github.com/JacobTheSnakob1/razer-keyd-tools.git && cd razer-keyd-tools && bash install.sh
+```
+
+Run it as your normal user, not with sudo; it asks for your password only when it needs it. Running it again updates an existing install. To remove: `bash uninstall.sh`.
+
+## Using mouse buttons for DPI
+
+Many Razer mice change DPI in firmware, so Linux never sees those buttons. One setup that works:
+
+1. In the mouse's own settings, make the DPI up/down buttons send **F22** and **F23** (and the DPI clutch **F24**).
+2. Add desktop shortcuts: F22 runs `razer-dpi up`, F23 runs `razer-dpi down`. In KDE this is System Settings → Keyboard → Shortcuts → Add New → Command or Script.
+3. To use F24 as a Hypershift key, add the mouse's ID to the same keyd config as the keypad and bind `f24 = layer(hypershift)`.
+
+## Files the tools use
+
+- keyd config: `/etc/keyd/*.conf`
+- DPI steps: `~/.config/razer-dpi/stages.json`
+- Taught keypad layout and app settings: `~/.config/keyd-gui/`
+- Background picture: `~/.local/share/keyd-gui/mascot.png`
+
+## Limits
+
+- keyd can't remap the scroll wheel; it's drawn only for reference.
+- The Tartarus Pro's analog features (actuation point, analog mode) aren't supported by any Linux tool.
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).

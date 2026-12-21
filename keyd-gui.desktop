@@ -1,0 +1,9 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Type=Application
+Name=keyd GUI
+Comment=Edit key remaps (keyd) and control Razer mouse DPI
+Exec=keyd-gui
+Icon=input-keyboard
+Terminal=false
+Categories=Settings;Utility;

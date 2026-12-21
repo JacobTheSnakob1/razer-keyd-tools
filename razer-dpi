@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""razer-dpi: step a Razer mouse's DPI up or down using OpenRazer.
+
+Usage:  razer-dpi up      (next higher DPI stage)
+        razer-dpi down    (next lower DPI stage)
+
+The DPI steps come from ~/.config/razer-dpi/stages.json (the Mouse DPI tab
+in keyd-gui writes it). If that file doesn't exist, STAGES below is used.
+Requires the openrazer daemon to be running (systemctl --user status
+openrazer-daemon) and the Python bindings (python-openrazer).
+"""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+VERSION = "1.3"
+STAGES = [400, 800, 1600, 3200, 6400]
+
+
+def load_stages():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    try:
+        data = json.loads((Path(base) / "razer-dpi" / "stages.json")
+                          .read_text())
+        stages = sorted({int(x) for x in data["stages"] if int(x) > 0})
+        return stages or list(STAGES)
+    except Exception:
+        return list(STAGES)
+
+
+def notify(msg):
+    try:
+        subprocess.run(["notify-send", "-a", "Razer DPI", "-t", "1500",
+                        "Razer DPI", msg], check=False)
+    except FileNotFoundError:
+        pass
+
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    notify(msg)
+    sys.exit(1)
+
+
+def next_stage(stages, current, direction):
+    if direction == "up":
+        higher = [s for s in stages if s > current]
+        return higher[0] if higher else stages[-1]
+    lower = [s for s in stages if s < current]
+    return lower[-1] if lower else stages[0]
+
+
+def main():
+    if len(sys.argv) == 2 and sys.argv[1] in ("--version", "-V"):
+        print(f"razer-dpi {VERSION}")
+        return
+    if len(sys.argv) != 2 or sys.argv[1] not in ("up", "down"):
+        print(__doc__)
+        sys.exit(2)
+    direction = sys.argv[1]
+
+    try:
+        from openrazer.client import DeviceManager
+    except ImportError:
+        fail("python-openrazer is not installed.")
+    try:
+        manager = DeviceManager()
+    except Exception as exc:
+        fail(f"Can't reach the OpenRazer daemon: {exc}")
+
+    mice = [d for d in manager.devices
+            if d.type == "mouse" and d.has("dpi")]
+    if not mice:
+        fail("No Razer mouse with DPI control found.")
+
+    wanted = load_stages()
+    for dev in mice:
+        limit = getattr(dev, "max_dpi", None) or max(wanted)
+        stages = sorted(s for s in wanted if s <= limit) or [limit]
+        current = dev.dpi[0]
+        target = next_stage(stages, current, direction)
+        if target != current:
+            dev.dpi = (target, target)
+        notify(f"{dev.name}: {target} DPI")
+        print(f"{dev.name}: {current} -> {target}")
+
+
+if __name__ == "__main__":
+    main()
