@@ -1,9 +1,9 @@
-razer-keyd-tools 1.4
+razer-keyd-tools 1.6
 ====================
 
 What this is
   keyd-gui   A point-and-click editor for keyd key remaps (Tartarus Pro
-             Hypershift layer, etc.) plus a "Mouse DPI" tab.
+             Hypershift layer, etc.) plus a "Mouse" tab.
   razer-dpi  A small command that steps your Razer mouse's DPI up or down.
              Only needed if your DPI buttons send keys. Bind it to keys (for example F22 = up, F23 = down) in
              KDE System Settings > Keyboard > Shortcuts > Add New >
@@ -16,8 +16,8 @@ Install / update (do this from inside this folder)
   Run it again whenever you get a newer folder. It replaces the old
   version and keeps all your settings.
 
-The Keypad view (Bindings page)
-  The Bindings page now shows a picture of your Tartarus Pro. Keys with a
+The Keypad page
+  The Keypad page shows a picture of your Tartarus Pro. Keys with a
   remap light up green and show what they do. Use the NORMAL / HYPERSHIFT
   tabs to see each layer. Click any key to change it, right-click for more.
   The "List" tab has the old table view.
@@ -26,15 +26,15 @@ The Keypad view (Bindings page)
   your hardware exactly. (Saved in ~/.config/keyd-gui/tartarus-layout.json)
 
 First time only
-  Open keyd GUI > Mouse DPI tab and set your DPI steps on the cards at the
+  Open keyd GUI > Mouse tab and set your DPI steps on the cards at the
   bottom. They are saved straight away.
 
 The mouse's profiles and buttons (Basilisk V3)
   The mouse keeps up to 5 profiles in its own memory. The button underneath
   switches between them. Polychromatic and OpenRazer only change profile 1,
   so if the mouse is on another one, their settings seem to do nothing. The
-  Mouse DPI tab shows which profile you're on and warns you about this.
-  Mouse DPI tab > BUTTONS shows what every mouse button does and lets you
+  Mouse tab shows which profile you're on and warns you about this.
+  Mouse tab > BUTTONS shows what every mouse button does and lets you
   change it without Windows:
     green = sends a key to Linux (keyd or a KDE shortcut decides)
     grey  = done inside the mouse (works, but Linux never sees it)
@@ -51,6 +51,7 @@ Which version do I have?
   The keyd-gui title bar shows it.   razer-dpi --version
 
 Where your settings live (never touched by install or uninstall)
+  Presets       ~/.config/keyd-gui/presets.json
   keyd remaps   /etc/keyd/*.conf  (a .bak copy is made on every save)
   DPI steps     on the mouse (Basilisk V3) and
                 ~/.config/razer-dpi/stages.json
@@ -59,6 +60,32 @@ Where your settings live (never touched by install or uninstall)
 
 Uninstall
   bash uninstall.sh
+
+What's new in 1.6
+  Easier to use:
+  - one dark look everywhere, and the window fits smaller screens
+  - an orange bar shows what isn't saved yet, with Discard and Save & Apply
+  - Undo and Redo (Ctrl+Z, Ctrl+Shift+Z), and Ctrl+S to save
+  - devices are shown by name instead of by number
+  - clicking a key goes straight to "What should it do?"
+  - bigger labels on the keypad picture
+  - the background picture is now behind the text, not over it
+  - rarely needed things moved to the "Advanced" menu: key monitor, config
+    text, config files and the keyd service
+  New:
+  - "Is everything working?" checks keyd, your devices, the mouse profile,
+    Hypershift and the popup, and helps fix problems
+  - "Light up keys I press" on the keypad picture (pauses your remaps)
+  - Presets: save your remaps under a name and switch between them
+  - Advanced > Back up everything / Restore a backup, including the mouse's
+    buttons and DPI steps
+
+What's new in 1.5
+  A popup shows the new speed whenever the DPI changes, even when the mouse
+  does it by itself, and tells you when you switch profile (Basilisk V3).
+  Turn it on or off on the Mouse page, or with:
+      razer-dpi popup on       razer-dpi popup off
+  Changing the DPI quickly now updates one popup instead of being blocked.
 
 What's new in 1.4
   The Mouse DPI page now reads the Basilisk V3's own memory:

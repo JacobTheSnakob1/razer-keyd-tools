@@ -22,24 +22,25 @@ import time
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QProcess, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QFontDatabase
+from PyQt6.QtGui import QFontDatabase, QKeySequence, QPalette, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QCompleter, QDialog,
     QDialogButtonBox, QDockWidget, QFormLayout, QGroupBox, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow,
-    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget,
+    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
+    QStackedWidget,
     QTabWidget, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout,
     QWidget,
 )
 
-from PyQt6.QtCore import QPointF, QRectF
+from PyQt6.QtCore import QEvent, QPointF, QRectF
 from PyQt6.QtGui import (QColor, QBrush, QFont, QFontMetricsF, QImage,
                          QPainterPathStroker,
                          QPainter, QPainterPath, QPen, QPixmap, QPolygonF)
 from PyQt6.QtWidgets import (QButtonGroup, QFileDialog, QFrame,
                              QListWidgetItem, QSlider, QSpinBox)
 
-APP_VERSION = "1.4"
+APP_VERSION = "1.6"
 CONFIG_DIR = Path("/etc/keyd")
 DEFAULT_TEMPLATE = "[ids]\n*\n\n[main]\n"
 
@@ -261,6 +262,7 @@ class Monitor(QObject):
         self.capture_cb = None
         self.capture_ids = None
         self.virtual_hint_shown = False
+        self.switching = False    # restarting to pause keyd, not stopping
         self.resume_timer = QTimer(self)
         self.resume_timer.setSingleShot(True)
         self.resume_timer.timeout.connect(self._resume_if_idle)
@@ -345,6 +347,27 @@ class Monitor(QObject):
             self.start(pause=True)
         elif not self.running():
             self.start()
+
+    def start_live(self):
+        """Listen to every key until stop_live(), with keyd paused."""
+        self.resume_timer.stop()
+        if self.running() and self.pause_mode:
+            return
+        pause = keyd_active()
+        if self.running():
+            if not pause:
+                return
+            self.restart_after = not self.privileged
+            self.switching = True
+            self.stop()
+            self.switching = False
+        self.start(pause=pause)
+
+    def stop_live(self):
+        if self.pause_mode:
+            self.resume_remaps()
+        else:
+            self.stop()
 
     def end_capture(self, schedule_resume=True):
         self.capture_cb = None
@@ -550,15 +573,17 @@ def describe_action(a):
         label = LAYER_LABEL.get(name)
         if kind == "layer":
             return (f"Acts as {label} while you hold it" if label else
-                    f"Switches to the '{name}' layer while you hold it")
+                    f"Switches to the {layer_label(name)} layer while you "
+                    "hold it")
         if kind == "toggle":
-            return f"Turns the '{name}' layer on or off each time you press it"
+            return (f"Turns the {layer_label(name)} layer on or off each time "
+                    "you press it")
         return f"Applies '{name}' to the next key you press only"
     m = re.match(r"^overload\(\s*([^,]+?)\s*,\s*(.+?)\s*\)$", a)
     if m:
         hold, tap = m.groups()
         h = (f"acts as {LAYER_LABEL[hold]}" if hold in LAYER_LABEL
-             else f"switches to the '{hold}' layer")
+             else f"switches to the {layer_label(hold)} layer")
         return f"Tap it: presses {tap}.  Hold it: {h}"
     m = re.match(r"^macro\((.*)\)$", a)
     if m:
@@ -585,6 +610,158 @@ def referenced_layers(a):
     return [n for n in names if n not in LAYER_LABEL and n != "main"]
 
 
+# --------------------------------------------------------------------------
+# Friendly names, change list, theme
+# --------------------------------------------------------------------------
+
+TARTARUS_ID = "1532:0244"
+KNOWN_DEVICES = {TARTARUS_ID: "Tartarus Pro", "1532:0099": "Basilisk V3",
+                 "1532:0203": "BlackWidow Chroma"}
+
+
+def connected_devices():
+    """{usb id: name} of the keyboards, keypads and mice plugged in now."""
+    try:
+        text = Path("/proc/bus/input/devices").read_text(errors="replace")
+    except OSError:
+        return {}
+    out = {}
+    for block in text.split("\n\n"):
+        i = re.search(r"Vendor=([0-9a-f]{4}) Product=([0-9a-f]{4})", block)
+        n = re.search(r'N: Name="(.*)"', block)
+        h = re.search(r"H: Handlers=(.*)", block)
+        if not (i and n and h) or not re.search(r"\bkbd\b|\bmouse\d", h[1]):
+            continue
+        did = f"{i[1]}:{i[2]}"
+        if i[1] in ("0000", "001f", VIRTUAL_VENDOR):  # 001f: PC speaker
+            continue
+        name = KNOWN_DEVICES.get(did) or re.sub(r"^(\w+) \1\b", r"\1", n[1])
+        if did not in out or len(name) < len(out[did]):
+            out[did] = name     # one device shows up several times
+    return out
+
+
+def device_label(did, connected=None):
+    if did == "*":
+        return "All keyboards"
+    if did.startswith("-"):
+        return "Not: " + device_label(did[1:], connected)
+    m = re.search(r"[0-9a-f]{4}:[0-9a-f]{4}", did.lower())
+    key = m.group(0) if m else did
+    return (KNOWN_DEVICES.get(key) or (connected or {}).get(key)
+            or f"Unknown device ({did})")
+
+
+def layer_label(name):
+    if name == "main":
+        return "Normal"
+    if name == "global":
+        return "Options"
+    return name[:1].upper() + name[1:]
+
+
+def config_changes(old, new):
+    """Plain-English list of what differs between two configs."""
+    def read(text):
+        binds, ids, layers = {}, [], []
+        for s in parse_config(text):
+            if s.name not in (None, "ids"):
+                layers.append(s.name)
+            for kind, a, b in s.lines:
+                if kind == "bind":
+                    binds[s.name, a] = b
+                elif kind == "id":
+                    ids.append(a)
+        return binds, ids, layers
+    (ob, oi, ol), (nb, ni, nl) = read(old), read(new)
+    out = [f"Layer added: {layer_label(n)}" for n in nl if n not in ol]
+    out += [f"Layer removed: {layer_label(n)}" for n in ol if n not in nl]
+    out += [f"Device added: {device_label(i)}" for i in ni if i not in oi]
+    out += [f"Device removed: {device_label(i)}" for i in oi if i not in ni]
+    for (layer, key), act in nb.items():
+        if ob.get((layer, key)) != act:
+            what = act if layer == "global" else describe_action(act)
+            out.append(f"{layer_label(layer)}, {key}: {what}")
+    out += [f"{layer_label(layer)}, {key}: cleared"
+            for layer, key in ob if (layer, key) not in nb and layer in nl]
+    return out or (["Comments or spacing"] if old != new else [])
+
+
+APP_QSS = """
+QToolTip { background: #1b1b1b; color: #eeeeee; border: 1px solid #444; }
+QPushButton, QToolButton { background: #1f1f1f; color: #dddddd;
+    border: 1px solid #3a3a3a; padding: 6px 12px; border-radius: 4px; }
+QPushButton:hover, QToolButton:hover { border-color: #44d62c; }
+QPushButton:checked, QToolButton:checked { border-color: #44d62c;
+    background: #12301a; }
+QPushButton:disabled, QToolButton:disabled { color: #5a5a5a;
+    border-color: #2a2a2a; }
+QPushButton:default { border-color: #2f7d22; }
+QPushButton::menu-indicator { image: none; width: 0; }
+QToolButton#miki { padding: 5px 8px; }
+QCheckBox { spacing: 8px; }
+QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #777;
+    border-radius: 3px; background: #1b1b1b; }
+QCheckBox::indicator:hover { border-color: #44d62c; }
+QCheckBox::indicator:checked { background: #44d62c; border-color: #44d62c; }
+QCheckBox::indicator:disabled { border-color: #3a3a3a; }
+QCheckBox:disabled { color: #5a5a5a; }
+QLineEdit, QPlainTextEdit, QListWidget, QTableWidget {
+    background: rgba(17, 17, 17, 215); color: #e6e6e6;
+    border: 1px solid #333; border-radius: 4px;
+    selection-background-color: #2f7d22; selection-color: #ffffff; }
+QLineEdit { padding: 5px; }
+QLineEdit:focus { border-color: #44d62c; }
+QListWidget::item { padding: 4px; }
+QListWidget::item:hover { background: #1f2f1f; }
+QListWidget::item:selected { background: #1d4a18; color: #ffffff; }
+QTableWidget { gridline-color: #2a2a2a; }
+QHeaderView::section { background: #1b1b1b; color: #aaaaaa; border: none;
+    border-bottom: 1px solid #333; padding: 5px; }
+QGroupBox { border: 1px solid #2f2f2f; border-radius: 6px;
+    margin-top: 20px; padding-top: 6px; }
+QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left;
+    padding: 2px 4px; color: #cfcfcf; font-weight: bold; }
+QTabWidget::pane { border: none; border-top: 1px solid #2f2f2f;
+    background: transparent; }
+QTabBar { background: transparent; }
+QTabBar::tab { background: transparent; color: #8a8a8a; font-weight: bold;
+    padding: 8px 18px; border-bottom: 2px solid transparent; }
+QTabBar::tab:hover { color: #dddddd; }
+QTabBar::tab:selected { color: #ffffff; border-bottom: 2px solid #44d62c; }
+QMenu { background: #1b1b1b; color: #dddddd; border: 1px solid #3a3a3a; }
+QMenu::item { padding: 6px 26px 6px 22px; }
+QMenu::item:selected { background: #1d4a18; }
+QMenu::item:disabled { color: #666; }
+QMenu::separator { height: 1px; background: #333; margin: 4px 8px; }
+#savebar { background: #33230d; border: 1px solid #7a5316;
+    border-radius: 6px; }
+#savebar QLabel { color: #f0b35a; font-weight: bold; }
+#savebar QPushButton#save { background: #2f7d22; color: #ffffff;
+    border-color: #44d62c; font-weight: bold; }
+"""
+
+
+def apply_theme(app):
+    """The same dark look everywhere, whatever the desktop theme is."""
+    app.setStyle("Fusion")
+    pal = QPalette()
+    role = QPalette.ColorRole
+    for r, c in ((role.Window, "#121212"), (role.WindowText, "#dddddd"),
+                 (role.Base, "#141414"), (role.AlternateBase, "#1b1b1b"),
+                 (role.Text, "#e6e6e6"), (role.Button, "#1f1f1f"),
+                 (role.ButtonText, "#dddddd"), (role.BrightText, "#ffffff"),
+                 (role.ToolTipBase, "#1b1b1b"), (role.ToolTipText, "#eeeeee"),
+                 (role.PlaceholderText, "#777777"), (role.Link, "#44d62c"),
+                 (role.Highlight, "#2f7d22"),
+                 (role.HighlightedText, "#ffffff")):
+        pal.setColor(r, QColor(c))
+    for r in (role.Text, role.ButtonText, role.WindowText):
+        pal.setColor(QPalette.ColorGroup.Disabled, r, QColor("#5a5a5a"))
+    app.setPalette(pal)
+    app.setStyleSheet(APP_QSS)
+
+
 class BindingDialog(QDialog):
     CHOICES = [
         ("key", "Press a different key"),
@@ -600,12 +777,17 @@ class BindingDialog(QDialog):
             ("G", "AltGr")]
 
     def __init__(self, parent, monitor, key_names, layers, key="", action="",
-                 allowed=None, option_mode=False):
+                 allowed=None, option_mode=False, layer="main",
+                 key_known=False):
         super().__init__(parent)
         self._ready = False
+        self.layer = layer
+        self.key_known = key_known and bool(key)
+        self.key_title = short_key_name(key) if key else ""
         self.monitor = monitor
         self.option_mode = option_mode
         self.setWindowTitle("Edit setting" if option_mode
+                            else f"Change {self.key_title}" if self.key_known
                             else "Edit key remap")
         self.setMinimumWidth(620)
         layout = QVBoxLayout(self)
@@ -638,6 +820,10 @@ class BindingDialog(QDialog):
             self._build_remap_ui(layout, key_names, layers, allowed)
             layout.addWidget(self.plain)
             layout.addWidget(self.warn)
+            adv = QCheckBox("Show the config line (advanced)")
+            adv.toggled.connect(self.line.setVisible)
+            self.line.hide()
+            layout.addWidget(adv)
             layout.addWidget(self.line)
 
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
@@ -652,6 +838,9 @@ class BindingDialog(QDialog):
             self.load_action(action)
         self._ready = True
         self.refresh()
+        if self.key_known and self.choice() == "key":
+            self.key_out.setFocus()
+            self.key_out.selectAll()
 
     # ---- UI --------------------------------------------------------------
 
@@ -683,9 +872,13 @@ class BindingDialog(QDialog):
             "Tip: Capture reads the key from the keyboard/mouse you're "
             "limiting this file to, so you don't have to know its name."))
         layout.addWidget(g)
+        g.setVisible(not self.key_known)
 
         # step 2
-        g = QGroupBox("2.  What should that key do?")
+        where = ("" if self.layer == "main"
+                 else f" in {layer_label(self.layer)}")
+        g = QGroupBox(f"What should  {self.key_title}  do{where}?"
+                      if self.key_known else "2.  What should that key do?")
         v = QVBoxLayout(g)
         self.type = QComboBox()
         for _id, label in self.CHOICES:
@@ -935,6 +1128,9 @@ class BindingDialog(QDialog):
         if not self._ready:
             return
         prob = self.problem()
+        if self.key_known:
+            prob = prob.replace("Step 2: ", "")
+            prob = prob[:1].upper() + prob[1:]
         self.warn.setText(prob)
         self.ok_btn.setEnabled(not prob)
         if prob or self.option_mode:
@@ -943,7 +1139,7 @@ class BindingDialog(QDialog):
             return
         k, a = self.values()
         self.plain.setText(
-            f"<b>Result:</b> when you press <b>{html.escape(k)}</b> -> "
+            f"<b>Result:</b> <b>{html.escape(short_key_name(k))}</b> \u2192 "
             f"{html.escape(describe_action(a))}.")
         self.line.setText(f"Config line:  {k} = {a}")
 
@@ -1066,7 +1262,7 @@ def next_stage(stages, current, direction):
 # Keypad view (Tartarus Pro, Synapse-style)
 # --------------------------------------------------------------------------
 
-KP_W, KP_H = 650, 720
+KP_W, KP_H = 650, 634
 C_BG = QColor("#0e0e0e")
 C_BODY = QColor("#161616")
 C_DECK = QColor("#101010")
@@ -1227,8 +1423,8 @@ def tartarus_body():
     palm = QPainterPath()
     palm.moveTo(96, 430)
     palm.cubicTo(150, 400, 400, 395, 452, 420)
-    palm.cubicTo(480, 520, 470, 690, 300, 705)
-    palm.cubicTo(140, 712, 92, 660, 96, 560)
+    palm.cubicTo(480, 490, 470, 612, 300, 620)
+    palm.cubicTo(140, 625, 92, 590, 96, 520)
     palm.closeSubpath()
     return deck, thumb, palm
 
@@ -1253,12 +1449,14 @@ def save_kp_layout(m):
 
 
 KP_QSS = """
-#kp { background: #0e0e0e; }
+#kp { background: transparent; }
 #kp QLabel { color: #9a9a9a; }
 #kp QLabel#kptitle { color: #ffffff; font-weight: bold; letter-spacing: 3px; }
 #kp QPushButton { background: #1b1b1b; color: #dddddd; border: 1px solid #333;
                   padding: 5px 12px; border-radius: 4px; }
 #kp QPushButton:hover { border-color: #44d62c; }
+#kp QPushButton:checked { background: #1d4a18; border-color: #44d62c;
+    color: #ffffff; }
 #kp QPushButton:disabled { color: #666; }
 #kp QPushButton[tab="true"] { background: transparent; border: none;
     border-bottom: 2px solid transparent; border-radius: 0; color: #888;
@@ -1284,7 +1482,8 @@ class KeypadCanvas(QWidget):
         self.learn_sid = None
         self._xf = (0.0, 0.0, 1.0)
         self.setMouseTracking(True)
-        self.setMinimumSize(480, 450)
+        self.setMinimumSize(420, 330)
+        self.pressed = set()    # keys held right now (live view)
 
     def slot_by_id(self, sid):
         return next((s for s in self.slots if s.sid == sid), None)
@@ -1367,7 +1566,6 @@ class KeypadCanvas(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        p.fillRect(self.rect(), C_BG)
         s = min(self.width() / KP_W, self.height() / KP_H)
         ox = (self.width() - KP_W * s) / 2
         oy = (self.height() - KP_H * s) / 2
@@ -1384,19 +1582,19 @@ class KeypadCanvas(QWidget):
         p.setBrush(QBrush(C_PALM))
         p.drawPath(palm)
         cushion = QPainterPath()
-        cushion.addRoundedRect(QRectF(130, 560, 310, 130), 50, 50)
+        cushion.addRoundedRect(QRectF(130, 512, 310, 92), 40, 40)
         cushion = cushion.intersected(palm)
         p.setBrush(QBrush(QColor("#121212")))
         p.drawPath(cushion)
         p.setPen(QPen(QColor("#2a2a2a"), 1.2, Qt.PenStyle.DashLine))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(QRectF(142, 572, 286, 106), 40, 40)
+        p.drawRoundedRect(QRectF(142, 522, 286, 72), 32, 32)
         f = QFont(p.font())
         f.setPointSizeF(8.0)
         f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 3)
         p.setFont(f)
         p.setPen(QColor("#3a3a3a"))
-        p.drawText(QRectF(150, 470, 290, 30),
+        p.drawText(QRectF(150, 456, 290, 30),
                    Qt.AlignmentFlag.AlignCenter.value, "PALM REST")
         # key deck and thumb module
         glow = QColor(C_GREEN)
@@ -1447,8 +1645,9 @@ class KeypadCanvas(QWidget):
         bound = bool(action)
         learning = slot.sid == self.learn_sid
         hover = slot.sid == self.hover and self.isEnabled()
+        down = slot.sid in self.pressed
 
-        if hover or learning:
+        if hover or learning or down:
             glow = QColor(C_GREEN)
             glow.setAlpha(60)
             p.setPen(QPen(glow, 7))
@@ -1457,6 +1656,8 @@ class KeypadCanvas(QWidget):
         fill = QColor(C_BOUND) if bound else QColor(C_KEY)
         if learning:
             fill = QColor(30, 70, 30)
+        if down:
+            fill = QColor("#2f9d20")
         edge = QPen(C_GREEN if (bound or learning or hover) else C_KEY_EDGE,
                     1.8 if bound else 1.2)
         if key is None and not learning:
@@ -1476,11 +1677,11 @@ class KeypadCanvas(QWidget):
                 self._draw_fit(p, tr, PAD_GLYPH.get(suffix, "?") if key
                                else "?", C_DIM, False, 12, 8)
             return
-        if slot.num:
+        if slot.num and not bound:
             f = QFont(p.font())
-            f.setPointSizeF(6.5)
+            f.setPointSizeF(7.5)
             p.setFont(f)
-            p.setPen(QColor("#5a5a5a"))
+            p.setPen(QColor("#6f6f6f"))
             p.drawText(QRectF(r.x() + 4, r.y() + 3, r.width() - 9, 12),
                        Qt.AlignmentFlag.AlignRight.value
                        | Qt.AlignmentFlag.AlignTop.value, slot.num)
@@ -1489,18 +1690,19 @@ class KeypadCanvas(QWidget):
             return
         if bound:
             f = QFont(p.font())
-            f.setPointSizeF(7.0)
+            f.setPointSizeF(9.0)
+            f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0)
             f.setBold(True)
             p.setFont(f)
-            p.setPen(C_DIM)
-            p.drawText(QRectF(r.x() + 8, r.y() + 4, r.width() - 16, 14),
+            p.setPen(QColor("#b5b5b5"))
+            p.drawText(QRectF(r.x() + 7, r.y() + 3, r.width() - 10, 16),
                        Qt.AlignmentFlag.AlignLeft.value
                        | Qt.AlignmentFlag.AlignTop.value, short_key_name(key))
             self._draw_fit(p, r.adjusted(5, 17, -5, -6),
-                           short_action(action), C_TEXT, True, 11, 6)
+                           short_action(action), C_TEXT, True, 13, 7)
         else:
-            self._draw_fit(p, r.adjusted(4, 4, -4, -4), short_key_name(key),
-                           C_DIM, False, 15, 8)
+            self._draw_fit(p, r.adjusted(4, 8, -4, -4), short_key_name(key),
+                           QColor("#b5b5b5"), False, 16, 9)
 
 
 class KeypadPanel(QWidget):
@@ -1557,8 +1759,18 @@ class KeypadPanel(QWidget):
         self.stop_btn.clicked.connect(self._learn_stop)
         self.reset_btn = QPushButton("Reset layout")
         self.reset_btn.clicked.connect(self.reset_layout)
+        self.live_btn = QPushButton("Light up keys I press")
+        self.live_btn.setCheckable(True)
+        self.live_btn.setToolTip(
+            "Press keys on your keypad and see them light up here. Your "
+            "remaps are paused while this is on.")
+        self.live_btn.clicked.connect(self.set_live)
+        self.live_layer = None      # layer shown before Hypershift was held
+        monitor.keyEvent.connect(self._live_key)
+        monitor.stateChanged.connect(self._live_state)
         for b in (self.skip_btn, self.stop_btn):
             b.hide()
+        bar.addWidget(self.live_btn)
         bar.addWidget(self.learn_btn)
         bar.addWidget(self.skip_btn)
         bar.addWidget(self.stop_btn)
@@ -1575,7 +1787,7 @@ class KeypadPanel(QWidget):
             "like mouse buttons) - click one to change it:")
         self.other_label.setWordWrap(True)
         self.other_list = QListWidget()
-        self.other_list.setMaximumHeight(96)
+        self.other_list.setMaximumHeight(62)
         self.other_list.itemClicked.connect(
             lambda it: self.editRequested.emit(it.data(Qt.ItemDataRole.UserRole)))
         v.addWidget(self.other_label)
@@ -1613,7 +1825,7 @@ class KeypadPanel(QWidget):
             b.deleteLater()
         self.tab_buttons = []
         for name in layers:
-            btn = QPushButton("NORMAL" if name == "main" else name.upper())
+            btn = QPushButton(layer_label(name).upper())
             btn.setCheckable(True)
             btn.setProperty("tab", True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1661,6 +1873,63 @@ class KeypadPanel(QWidget):
         menu.addAction("Teach it this key (press it on your device)...",
                        lambda: self.learn_one(sid, then_edit=False))
         menu.exec(gpos)
+
+    # ---- live view ---------------------------------------------------------
+
+    def set_live(self, on):
+        if on:
+            self.status.setText(
+                "Press keys on your keypad to see them light up. Your remaps "
+                "are paused until you click the button again (you may be "
+                "asked for your password).")
+            self.monitor.start_live()
+        else:
+            self.monitor.stop_live()
+            self._live_off()
+
+    def _live_off(self):
+        self.live_btn.setChecked(False)
+        self.canvas.pressed.clear()
+        self.canvas.update()
+        if self.live_layer is not None:
+            back, self.live_layer = self.live_layer, None
+            self.layerChanged.emit(back[1])
+        if not self.learn_queue and self.learn_single is None:
+            self.status.setText("Click a key to choose what it does. "
+                                "Right-click for more options.")
+
+    def _live_state(self, running):
+        if not running and self.live_btn.isChecked() \
+                and not self.monitor.switching:
+            self._live_off()        # stopped, cancelled or timed out
+
+    def _live_key(self, _name, did, key, state):
+        if not self.live_btn.isChecked() \
+                or did.startswith(VIRTUAL_VENDOR + ":"):
+            return
+        allowed = self.get_allowed()
+        if allowed and did not in allowed:
+            return
+        sids = {s for s, k in self.key_map.items() if k == key}
+        if state == "up":
+            self.canvas.pressed -= sids
+            if self.live_layer and self.live_layer[0] == key:
+                back, self.live_layer = self.live_layer, None
+                self.layerChanged.emit(back[1])
+        else:
+            self.canvas.pressed |= sids
+            if self.live_layer is None and self.current == "main":
+                # holding the Hypershift key shows that layer
+                m = re.match(r"^layer\((\w+)\)$", self.binds.get(key, ""))
+                if m and m.group(1) in self.layers:
+                    self.live_layer = (key, "main")
+                    self.layerChanged.emit(m.group(1))
+            act = self.binds.get(key)
+            self.status.setText(
+                f"You pressed <b>{html.escape(short_key_name(key))}</b>: "
+                + html.escape(describe_action(act) if act else "not remapped")
+                + ("" if sids else " (not on this picture)"))
+        self.canvas.update()
 
     # ---- teaching the layout ---------------------------------------------
 
@@ -2049,7 +2318,7 @@ class MouseHid:
 
 
 DPI_QSS = """
-#dpi { background: #0e0e0e; }
+#dpi { background: transparent; }
 #dpi QLabel { color: #9a9a9a; }
 #dpi QLabel[role="title"] { color: #ffffff; font-weight: bold;
     letter-spacing: 3px; }
@@ -2160,7 +2429,6 @@ class MouseCanvas(QWidget):
     def paintEvent(self, _ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), C_BG)
         s = min(self.width() / MS_W, self.height() / MS_H)
         ox = (self.width() - MS_W * s) / 2
         oy = (self.height() - MS_H * s) / 2
@@ -2335,7 +2603,6 @@ class ButtonsCanvas(QWidget):
     def paintEvent(self, _ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), C_BG)
         s = min(self.width() / MB_W, self.height() / MB_H)
         self._xf = ((self.width() - MB_W * s) / 2,
                     (self.height() - MB_H * s) / 2, s)
@@ -2717,7 +2984,7 @@ class ButtonsPanel(QWidget):
             return "keyd isn't listening to this mouse"
         m = re.match(r"^layer\(\s*([^),]+?)\s*\)$", act or "")
         if m:
-            return f"keyd: {m.group(1)} layer while held"
+            return f"keyd: {layer_label(m.group(1))} while held"
         if act:
             return "keyd: " + describe_action(act)
         return "No keyd rule: apps and KDE shortcuts get it"
@@ -2820,6 +3087,7 @@ class StageCard(QFrame):
         self.spin.setSingleStep(50)
         self.spin.setValue(value)
         self.spin.setSuffix(" DPI")
+        self.spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         self.spin.setKeyboardTracking(False)
         self.spin.editingFinished.connect(self._done)
         v.addWidget(self.spin)
@@ -2854,7 +3122,7 @@ class DpiTab(QWidget):
         v = QVBoxLayout(self)
 
         head = QHBoxLayout()
-        t = QLabel("MOUSE DPI")
+        t = QLabel("MOUSE")
         t.setProperty("role", "title")
         head.addWidget(t)
         head.addSpacing(18)
@@ -2868,6 +3136,9 @@ class DpiTab(QWidget):
         b.clicked.connect(self.refresh)
         head.addWidget(b)
         head.addStretch(1)
+        lab = QLabel("Changes on this page are saved straight away")
+        lab.setProperty("role", "hint")
+        head.addWidget(lab)
         self.help_btn = QPushButton("How does this work?")
         self.help_btn.setCheckable(True)
         head.addWidget(self.help_btn)
@@ -2953,6 +3224,8 @@ class DpiTab(QWidget):
         self.buttons = ButtonsPanel(self.get_bind, edit_key, self.listening,
                                     self.say)
         self.buttons.changed.connect(self.update_callouts)
+        self.buttons.changed.connect(
+            lambda: getattr(self.window(), "update_undo", lambda: None)())
         self.pages.addWidget(self.buttons)
 
         body = QHBoxLayout()
@@ -3011,6 +3284,14 @@ class DpiTab(QWidget):
         self.keep_btn.clicked.connect(
             lambda: self.add_step(self._snap(self.slider.value())))
         right.addWidget(self.keep_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        right.addSpacing(14)
+        self.popup_box = QCheckBox("Show a popup when the DPI changes")
+        self.popup_box.setStyleSheet("color: #dddddd;")
+        self.popup_box.setToolTip(
+            "Shows the new speed on screen, also when this app is closed. "
+            "Starts by itself when you log in.")
+        self.popup_box.clicked.connect(self.set_popup)
+        right.addWidget(self.popup_box)
         right.addStretch(1)
         body.addLayout(right, 2)
         v.addLayout(body, 1)
@@ -3207,6 +3488,25 @@ class DpiTab(QWidget):
         self.show_current()
         self.update_callouts()
 
+    def popup_command(self, what):
+        """Run 'razer-dpi popup ...'. Returns (worked, what it said)."""
+        try:
+            r = subprocess.run(["razer-dpi", "popup", what], timeout=15,
+                               capture_output=True, text=True)
+            return r.returncode == 0, (r.stdout + r.stderr).strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)
+
+    def refresh_popup(self):
+        ok, text = self.popup_command("status") if self.hid else (False, "")
+        self.popup_box.setVisible(ok)
+        self.popup_box.setChecked(text == "on")
+
+    def set_popup(self, on):
+        ok, text = self.popup_command("on" if on else "off")
+        self.say(text, error=not ok)
+        self.refresh_popup()
+
     def show_facts(self):
         if self.active is None:
             return
@@ -3268,6 +3568,7 @@ class DpiTab(QWidget):
             self.dev_combo.addItem(d.name)
         self.dev_combo.blockSignals(False)
         self.load_mouse()
+        self.refresh_popup()
 
     def find_openrazer(self, why):
         """Other Razer mice: DPI only, through the OpenRazer service."""
@@ -3483,16 +3784,15 @@ def save_settings(d):
         pass
 
 
-class MascotOverlay(QWidget):
-    """Draws the picture in the bottom-right corner over the whole window,
-    see-through, and lets every click pass through to the app."""
+class Backdrop(QWidget):
+    """The window's background, with the picture in the bottom-right corner.
+    Everything else is drawn on top of it, so it never covers any text."""
     MAX_H = 1400   # keep a smaller copy in memory, not the full-size file
 
-    def __init__(self, parent):
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         self.opacity = 0.3
+        self.shown = False
         self.img = None
         self._cache = None
 
@@ -3509,18 +3809,396 @@ class MascotOverlay(QWidget):
         self.update()
         return True
 
+    def show_picture(self, on):
+        self.shown = on
+        self.update()
+
     def paintEvent(self, _ev):
-        if self.img is None:
+        p = QPainter(self)
+        p.fillRect(self.rect(), C_BG)
+        if not self.shown or self.img is None:
             return
-        h = int(self.height() * 0.92)
+        h = max(int(self.height() * 0.92), 1)
         if self._cache is None or self._cache.height() != h:
             self._cache = QPixmap.fromImage(self.img.scaledToHeight(
-                max(h, 1), Qt.TransformationMode.SmoothTransformation))
+                h, Qt.TransformationMode.SmoothTransformation))
         pm = self._cache
-        p = QPainter(self)
         p.setOpacity(self.opacity)
-        p.drawPixmap(self.width() - pm.width(), self.height() - pm.height(), pm)
-        p.end()
+        p.drawPixmap(self.width() - pm.width(), self.height() - pm.height(),
+                     pm)
+
+
+# --------------------------------------------------------------------------
+# Presets, backup and "Is everything working?"
+# --------------------------------------------------------------------------
+
+def presets_path():
+    return settings_path().with_name("presets.json")
+
+
+def load_presets():
+    """{name: config text}"""
+    try:
+        data = json.loads(presets_path().read_text())
+        return {str(k): v for k, v in data.items() if isinstance(v, str)}
+    except Exception:
+        return {}
+
+
+def save_presets(presets):
+    p = presets_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(presets, indent=2) + "\n")
+
+
+def with_devices_of(text, sections):
+    """A preset's remaps, but keeping the current file's device list."""
+    new = [s for s in parse_config(text) if s.name != "ids"]
+    ids = find_section(sections, "ids")
+    if ids:
+        new.insert(1, ids)
+    return new
+
+
+def runs_commands(text):
+    """keyd's command() runs programs as root: worth a warning when a config
+    comes from a file."""
+    return bool(re.search(r"command\s*\(", text))
+
+
+BACKUP_FORMAT = "keyd-gui-backup"
+
+
+def make_backup(config_name, config_text, hid):
+    data = {"format": BACKUP_FORMAT, "version": 1, "app": APP_VERSION,
+            "config": {"name": config_name, "text": config_text},
+            "taught_keys": load_kp_layout(), "presets": load_presets(),
+            "dpi_steps": load_stages(), "mouse": {}}
+    if hid:
+        for n in hid.profiles():
+            data["mouse"][str(n)] = {
+                "buttons": {str(b): raw.hex()
+                            for b, raw in hid.buttons(n).items()},
+                "steps": hid.stages(n)}
+    return data
+
+
+def read_backup(path):
+    """Load and check a backup file; ValueError with a plain message."""
+    try:
+        if Path(path).stat().st_size > 5_000_000:
+            raise ValueError("That file is too big to be a backup.")
+        data = json.loads(Path(path).read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError("That file can't be read as a backup.") from None
+    if not isinstance(data, dict) or data.get("format") != BACKUP_FORMAT:
+        raise ValueError("That isn't a keyd GUI backup.")
+    if data.get("version") != 1:
+        raise ValueError("That backup was made by a newer version of this "
+                         "app.")
+    try:
+        slots = {s.sid for s in build_tartarus_slots()}
+        out = {"text": str(data["config"]["text"]),
+               "taught": {k: (str(v) if v else None)
+                          for k, v in data["taught_keys"].items()
+                          if k in slots},
+               "presets": {str(k): str(v)
+                           for k, v in data["presets"].items()},
+               "mouse": {}}
+        for n, d in data["mouse"].items():
+            buttons = {int(b): bytes.fromhex(r)
+                       for b, r in d["buttons"].items()}
+            steps = [int(x) for x in d["steps"]]
+            if not 1 <= int(n) <= 5 \
+                    or any(b not in MOUSE_BUTTONS or len(r) != 7 or r[1] > 5
+                           for b, r in buttons.items()) \
+                    or not 1 <= len(steps) <= MouseHid.MAX_STAGES \
+                    or any(not 100 <= x <= MouseHid.max_dpi for x in steps):
+                raise ValueError
+            out["mouse"][int(n)] = (buttons, steps)
+        return out
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ValueError("That backup is damaged, so nothing was changed.") \
+            from None
+
+
+def restore_mouse(hid, saved):
+    """Write a backup's buttons and steps to the mouse. Only touches what is
+    different. Returns the number of changes."""
+    count = 0
+    have = hid.profiles()
+    for n, (buttons, steps) in saved.items():
+        if n not in have:
+            continue
+        now = hid.buttons(n)
+        todo = {b: r for b, r in buttons.items()
+                if b != 0x01 and fn_clean(r) != now[b]}
+        if todo:
+            save_mouse_backup(n, now)
+        for b, raw in todo.items():
+            hid.set_button(n, b, raw)
+            count += 1
+        if hid.stages(n) != steps:
+            hid.set_stages(n, steps)
+            count += 1
+    return count
+
+
+class RestoreDialog(QDialog):
+    def __init__(self, parent, data, has_mouse):
+        super().__init__(parent)
+        self.setWindowTitle("Restore a backup")
+        self.setMinimumWidth(460)
+        v = QVBoxLayout(self)
+        v.addWidget(QLabel("<b>What should be put back?</b>"))
+        self.boxes = {}
+        n = len(config_changes("", data["text"]))
+        for key, label, on in (
+                ("config", f"Keypad remaps ({n} settings) - you still press "
+                           "Save afterwards", True),
+                ("mouse", "Mouse buttons and DPI steps - saved on the mouse "
+                          "straight away", bool(data["mouse"]) and has_mouse),
+                ("taught", "The keys you taught the keypad picture",
+                 bool(data["taught"])),
+                ("presets", f"Presets ({len(data['presets'])}) - ones with "
+                            "the same name are replaced",
+                 bool(data["presets"]))):
+            cb = QCheckBox(label)
+            cb.setChecked(on)
+            cb.setEnabled(on)
+            self.boxes[key] = cb
+            v.addWidget(cb)
+        if data["mouse"] and not has_mouse:
+            v.addWidget(QLabel("Plug in the Basilisk V3 to restore the "
+                               "mouse part."))
+        if any(map(runs_commands, [data["text"],
+                                   *data["presets"].values()])):
+            w = QLabel("Careful: this backup contains keyd command() "
+                       "entries. They run programs as administrator. Only "
+                       "continue if you made this backup yourself.")
+            w.setWordWrap(True)
+            w.setStyleSheet("color: #f0b35a;")
+            v.addWidget(w)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel)
+        bb.button(QDialogButtonBox.StandardButton.Ok).setText("Restore")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+
+    def wants(self, key):
+        return self.boxes[key].isChecked()
+
+
+def systemctl_says(*args):
+    try:
+        return subprocess.run(["systemctl", *args], capture_output=True,
+                              text=True, timeout=3).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+
+def dpi_shortcut_exists(direction):
+    """Does a desktop shortcut run 'razer-dpi up' (or down)?"""
+    folder = _xdg("XDG_DATA_HOME", "~/.local/share") / "applications"
+    try:
+        return any(re.search(rf"^Exec=.*razer-dpi\"? {direction}\b",
+                             f.read_text(errors="replace"), re.M)
+                   for f in folder.glob("*.desktop"))
+    except OSError:
+        return False
+
+
+class HealthDialog(QDialog):
+    """Checks the whole chain and offers a fix for whatever is wrong."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("Is everything working?")
+        self.resize(640, 520)
+        v = QVBoxLayout(self)
+        self.summary = QLabel()
+        f = self.summary.font()
+        f.setPointSize(f.pointSize() + 4)
+        f.setBold(True)
+        self.summary.setFont(f)
+        v.addWidget(self.summary)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        v.addWidget(area, 1)
+        self.area = area
+        r = QHBoxLayout()
+        b = QPushButton("Check again")
+        b.clicked.connect(self.check)
+        r.addWidget(b)
+        r.addStretch(1)
+        b = QPushButton("Close")
+        b.clicked.connect(self.accept)
+        r.addWidget(b)
+        v.addLayout(r)
+        self.check()
+
+    def results(self):
+        """[(state, title, explanation, button text, fix)], where state is
+        "ok", "warn" or "bad"."""
+        win, out = self.win, []
+
+        def add(state, title, text="", label="", fix=None):
+            out.append((state, title, text, label, fix))
+        # keyd
+        if systemctl_says("is-active", "keyd") == "active":
+            add("ok", "keyd is running")
+        else:
+            add("bad", "keyd isn't running",
+                "None of your remaps work until it is.", "Start it",
+                lambda: win.service("start", self.check))
+        if systemctl_says("is-enabled", "keyd") != "enabled":
+            add("warn", "keyd doesn't start with the computer",
+                "Your remaps will be gone after a restart.",
+                "Start it at boot", lambda: win.service("enable", self.check))
+        if win.dirty:
+            add("warn", "You have changes that aren't saved",
+                "They don't work until you save them.", "Save them",
+                lambda: (self.accept(), win.save()))
+        problem = win.check_config(win.path) if win.path else None
+        if not win.path or not Path(win.path).exists():
+            add("bad", "There's no saved config yet",
+                "Set up some remaps and press Save & Apply.")
+        elif problem:
+            add("bad", "keyd found a problem in your saved config", problem)
+        else:
+            add("ok", "Your saved config is valid")
+        # devices
+        here, ids = connected_devices(), allowed_ids(win.sections)
+        for did in (TARTARUS_ID, MouseHid.usb_id):
+            name = KNOWN_DEVICES[did]
+            if did not in here:
+                add("warn", f"{name} isn't plugged in",
+                    "Skip this if you're not using it right now.")
+            elif ids is not None and did not in ids:
+                add("bad", f"keyd isn't set up for the {name}",
+                    "It's plugged in, but not in the device list, so its "
+                    "remaps won't work.", "Add it",
+                    lambda did=did: (win.add_device_id(did), self.check()))
+            else:
+                add("ok", f"{name} is plugged in and set up in keyd")
+        # the mouse's own settings
+        self.check_mouse(add, MouseHid.usb_id in here)
+        if systemctl_says("--user", "is-active",
+                          "openrazer-daemon") == "active":
+            add("ok", "OpenRazer is running (used by Polychromatic)")
+        else:
+            add("warn", "OpenRazer isn't running",
+                "Polychromatic needs it for lighting. Your remaps and DPI "
+                "don't.")
+        return out
+
+    def check_mouse(self, add, plugged_in):
+        win = self.win
+        main = find_section(win.sections, "main")
+        layer_keys = {l[1] for l in (main.lines if main else [])
+                      if l[0] == "bind" and referenced_layers(l[2])}
+        path = MouseHid.find()
+        buttons = {}
+        hid = None
+        if path:
+            try:
+                hid = MouseHid(path)
+                n = hid.active_profile()
+                buttons = hid.buttons(n)
+                if n == 1:
+                    add("ok", "The mouse is on profile 1")
+                else:
+                    add("bad", f"The mouse is on profile {n} "
+                               f"({PROFILE_COLOR.get(n, '?')})",
+                        "Polychromatic only works on profile 1. Press the "
+                        "button underneath the mouse, then Check again.")
+            except OSError as exc:
+                add("bad", "The mouse's own settings can't be read",
+                    f"{exc}. Try unplugging it and plugging it back in.")
+            finally:
+                if hid:
+                    hid.close()
+        elif plugged_in:
+            add("bad", "The mouse's own settings can't be found",
+                "Try unplugging it and plugging it back in.")
+        on_mouse = [MOUSE_BUTTONS[b] for b, raw in buttons.items()
+                    if fn_key(raw) in layer_keys]
+        on_pad = layer_keys & {k for k in win.keypad.key_map.values() if k}
+        if on_mouse or on_pad:
+            add("ok", "Hypershift is set up", "Hold: "
+                + ", ".join(on_mouse + sorted(on_pad)))
+        else:
+            add("warn", "Hypershift isn't set up",
+                "No button or key switches to another layer while you hold "
+                "it.", "Set it up",
+                lambda: (self.accept(), win.hypershift_wizard()))
+        for b, direction in ((0x6a, "up"), (0x60, "down")):
+            raw = buttons.get(b)
+            if not raw or not fn_sends_key(raw):
+                continue
+            key = (fn_key(raw) or "a key").upper()
+            if dpi_shortcut_exists(direction):
+                add("ok", f"{MOUSE_BUTTONS[b]} sends {key}, and there's a "
+                          f"shortcut for \"razer-dpi {direction}\"")
+            else:
+                add("warn", f"{MOUSE_BUTTONS[b]} sends {key}, but nothing "
+                            "uses it",
+                    "Add a KDE shortcut for that key which runs:  "
+                    f"/usr/local/bin/razer-dpi {direction}")
+        if buttons:
+            ok, text = win.dpi_tab.popup_command("status")
+            if ok and text == "on":
+                add("ok", "The DPI popup is on")
+            elif ok:
+                add("warn", "The DPI popup is off",
+                    "Turn it on to see the new DPI when it changes.",
+                    "Turn it on",
+                    lambda: (win.dpi_tab.set_popup(True), self.check()))
+
+    def check(self):
+        rows = self.results()
+        w = QWidget()
+        v = QVBoxLayout(w)
+        order = {"bad": 0, "warn": 1, "ok": 2}
+        look = {"ok": ("\u2714", "#44d62c"), "warn": ("!", "#f0b35a"),
+                "bad": ("\u2716", "#e74c3c")}
+        for state, title, text, label, fix in sorted(
+                rows, key=lambda r: order[r[0]]):
+            r = QHBoxLayout()
+            mark = QLabel(look[state][0])
+            mark.setFixedWidth(24)
+            mark.setStyleSheet(f"color: {look[state][1]}; font-weight: bold;"
+                               " font-size: 14pt;")
+            r.addWidget(mark, 0, Qt.AlignmentFlag.AlignTop)
+            lab = QLabel(f"<b>{html.escape(title)}</b>"
+                         + (f"<br><span style='color:#999'>"
+                            f"{html.escape(text)}</span>" if text else ""))
+            lab.setWordWrap(True)
+            r.addWidget(lab, 1)
+            if fix:
+                b = QPushButton(label)
+                # later, because checking again replaces this very button
+                b.clicked.connect(
+                    lambda _c=False, fix=fix: QTimer.singleShot(0, fix))
+                r.addWidget(b)
+            v.addLayout(r)
+        v.addStretch(1)
+        self.area.setWidget(w)
+        bad = sum(r[0] == "bad" for r in rows)
+        warn = sum(r[0] == "warn" for r in rows)
+        if bad:
+            text = f"{bad} problem{'s' * (bad > 1)} found"
+        elif warn:
+            text = (f"Working, with {warn} thing{'s' * (warn > 1)} to look "
+                    "at")
+        else:
+            text = "Everything is working"
+        self.summary.setText(text)
+        self.summary.setStyleSheet(
+            "color: " + look["bad" if bad else "warn" if warn else "ok"][1])
 
 
 # --------------------------------------------------------------------------
@@ -3530,7 +4208,7 @@ class MascotOverlay(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.resize(1050, 760)
+        self.resize(1100, 780)
         self.monitor = Monitor(self)
         self.key_names = load_key_names()
         self.sections = parse_config(DEFAULT_TEMPLATE)
@@ -3542,6 +4220,10 @@ class MainWindow(QMainWindow):
         self._procs = []
         self._loading_raw = False
         self.raw_edited = False
+        self.saved_text = None      # what's on disk (None = nothing yet)
+        self.snap = ("", "main")    # config text and layer, for undo
+        self.undo_stack, self.redo_stack = [], []
+        self.settings = load_settings()
 
         self._build_ui()
         self._build_monitor_dock()
@@ -3551,32 +4233,20 @@ class MainWindow(QMainWindow):
         self.timer.start(3000)
         self.update_service_status()
 
-        self.settings = load_settings()
-        self.mascot = MascotOverlay(self)
         self.mascot.opacity = float(self.settings.get("mascot_opacity", 0.3))
         has_pic = self.mascot.load(mascot_path())
-        show = has_pic and self.settings.get("mascot", True)
-        self.mascot_btn.setChecked(bool(show))
-        self.mascot.setVisible(bool(show))
+        show = bool(has_pic and self.settings.get("mascot", True))
+        self.mascot_btn.setChecked(show)
+        self.mascot.show_picture(show)
 
     # ---- background picture ------------------------------------------------
 
-    def resizeEvent(self, ev):
-        super().resizeEvent(ev)
-        if hasattr(self, "mascot"):
-            self.mascot.setGeometry(self.rect())
-            self.mascot.raise_()
-
     def set_mascot_visible(self, on):
-        if not hasattr(self, "mascot"):
-            return
         if on and self.mascot.img is None:
             if not self.choose_mascot():
                 self.mascot_btn.setChecked(False)
                 return
-        self.mascot.setGeometry(self.rect())
-        self.mascot.raise_()
-        self.mascot.setVisible(on)
+        self.mascot.show_picture(on)
         self.settings["mascot"] = on
         save_settings(self.settings)
 
@@ -3610,7 +4280,7 @@ class MainWindow(QMainWindow):
     # ---- UI construction -------------------------------------------------
 
     def _build_ui(self):
-        central = QWidget()
+        central = self.mascot = Backdrop()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
 
@@ -3620,8 +4290,8 @@ class MainWindow(QMainWindow):
         bl = QHBoxLayout(self.pause_banner)
         bl.setContentsMargins(10, 6, 10, 6)
         lab = QLabel("<b>Your remaps are paused</b> so keyd-gui can hear "
-                     "the real keys on your device. They turn back on by "
-                     "themselves when you finish.")
+                     "the real keys on your device. They turn back on when "
+                     "you finish.")
         lab.setWordWrap(True)
         bl.addWidget(lab, 1)
         b = QPushButton("Turn remaps back on now")
@@ -3632,41 +4302,46 @@ class MainWindow(QMainWindow):
         root.addWidget(self.pause_banner)
 
         top = QHBoxLayout()
-        top.addWidget(QLabel("Config file:"))
+        self.file_label = QLabel("Config file:")
+        top.addWidget(self.file_label)
         self.file_combo = QComboBox()
-        self.file_combo.setMinimumWidth(180)
+        self.file_combo.setMinimumWidth(150)
         self.file_combo.activated.connect(self.on_file_chosen)
         top.addWidget(self.file_combo)
-        b = QPushButton("New file...")
-        b.clicked.connect(self.new_file)
-        top.addWidget(b)
-        b = QPushButton("Reload from disk")
-        b.clicked.connect(self.reload_from_disk)
-        top.addWidget(b)
-        b = QPushButton("Hypershift wizard...")
+        self.undo_btn = QPushButton("\u21B6 Undo")
+        self.undo_btn.setToolTip("Undo the last change (Ctrl+Z)")
+        self.undo_btn.clicked.connect(self.undo)
+        top.addWidget(self.undo_btn)
+        self.redo_btn = QPushButton("\u21B7 Redo")
+        self.redo_btn.setToolTip("Do it again (Ctrl+Shift+Z)")
+        self.redo_btn.clicked.connect(self.redo)
+        top.addWidget(self.redo_btn)
+        for keys, fn in (("Ctrl+Z", self.undo), ("Ctrl+Shift+Z", self.redo),
+                         ("Ctrl+S", self.save)):
+            QShortcut(QKeySequence(keys), self, activated=fn)
+        b = QPushButton("Set up Hypershift...")
         b.clicked.connect(self.hypershift_wizard)
+        top.addWidget(b)
+        b = QPushButton("Presets \u25BE")
+        b.setToolTip("Save your keypad remaps under a name and switch "
+                     "between them")
+        self.preset_menu = QMenu(b)
+        self.preset_menu.aboutToShow.connect(self.fill_preset_menu)
+        b.setMenu(self.preset_menu)
         top.addWidget(b)
         top.addStretch(1)
 
         self.service_label = QLabel()
         top.addWidget(self.service_label)
-        sb = QToolButton()
-        sb.setText("keyd service")
-        sb.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        menu = QMenu(sb)
-        for text, fn in (
-            ("Start", lambda: self.service("start")),
-            ("Stop", lambda: self.service("stop")),
-            ("Restart", lambda: self.service("restart")),
-            ("Enable at boot and start", lambda: self.service("enable")),
-            ("Reload config", self.reload_keyd),
-        ):
-            menu.addAction(text, fn)
-        sb.setMenu(menu)
-        top.addWidget(sb)
+        b = QPushButton("Is everything working?")
+        b.setToolTip("Checks keyd, your devices, the mouse and Hypershift, "
+                     "and helps fix problems")
+        b.clicked.connect(self.health_check)
+        top.addWidget(b)
 
         self.mascot_btn = QToolButton()
         self.mascot_btn.setText("\U0001F431 Miki")
+        self.mascot_btn.setObjectName("miki")
         self.mascot_btn.setCheckable(True)
         self.mascot_btn.setToolTip(
             "Show or hide the background picture.\n"
@@ -3684,10 +4359,50 @@ class MainWindow(QMainWindow):
         self.mascot_btn.toggled.connect(self.set_mascot_visible)
         top.addWidget(self.mascot_btn)
 
-        self.save_btn = QPushButton("Save && Apply")
-        self.save_btn.clicked.connect(self.save)
-        top.addWidget(self.save_btn)
+        b = QPushButton("Advanced \u25BE")
+        menu = QMenu(b)
+        menu.addAction("Back up everything to a file...", self.backup)
+        menu.addAction("Restore a backup...", self.restore)
+        menu.addSeparator()
+        self.monitor_act = menu.addAction("Show the key monitor")
+        self.monitor_act.setCheckable(True)
+        self.raw_act = menu.addAction("Edit the config as text")
+        self.raw_act.setCheckable(True)
+        self.raw_act.toggled.connect(self.show_raw)
+        menu.addSeparator()
+        menu.addAction("New config file...", self.new_file)
+        menu.addAction("Load the config file again", self.reload_from_disk)
+        sm = menu.addMenu("keyd service")
+        for text, fn in (
+            ("Start", lambda: self.service("start")),
+            ("Stop", lambda: self.service("stop")),
+            ("Restart", lambda: self.service("restart")),
+            ("Start it at boot", lambda: self.service("enable")),
+            ("Reload config", self.reload_keyd),
+        ):
+            sm.addAction(text, fn)
+        b.setMenu(menu)
+        top.addWidget(b)
         root.addLayout(top)
+
+        # only there while something isn't saved
+        self.save_bar = QFrame()
+        self.save_bar.setObjectName("savebar")
+        r = QHBoxLayout(self.save_bar)
+        r.setContentsMargins(12, 6, 8, 6)
+        self.save_text = QLabel()
+        r.addWidget(self.save_text, 1)
+        b = QPushButton("Discard")
+        b.setToolTip("Go back to what's saved (you can undo this)")
+        b.clicked.connect(self.discard)
+        r.addWidget(b)
+        self.save_btn = QPushButton("Save && Apply")
+        self.save_btn.setObjectName("save")
+        self.save_btn.setToolTip("Ctrl+S")
+        self.save_btn.clicked.connect(self.save)
+        r.addWidget(self.save_btn)
+        self.save_bar.hide()
+        root.addWidget(self.save_bar)
 
         self.tabs = QTabWidget()
         root.addWidget(self.tabs, 1)
@@ -3696,19 +4411,15 @@ class MainWindow(QMainWindow):
         page = QWidget()
         h = QHBoxLayout(page)
         lw = QWidget()
-        lw.setFixedWidth(270)
+        lw.setFixedWidth(230)
         left = QVBoxLayout(lw)
         left.setContentsMargins(0, 0, 0, 0)
         h.addWidget(lw)
 
-        g = QGroupBox("Devices this file applies to")
+        g = QGroupBox("Works on these devices")
         v = QVBoxLayout(g)
         self.ids_list = QListWidget()
         v.addWidget(self.ids_list)
-        hint = QLabel("* = all keyboards. Use the monitor below to find "
-                      "a device ID.")
-        hint.setWordWrap(True)
-        v.addWidget(hint)
         r = QHBoxLayout()
         for text, fn in (("Add...", self.add_id), ("Remove", self.remove_id)):
             b = QPushButton(text)
@@ -3720,11 +4431,12 @@ class MainWindow(QMainWindow):
         g = QGroupBox("Layers")
         v = QVBoxLayout(g)
         self.layer_list = QListWidget()
-        self.layer_list.currentTextChanged.connect(self.on_layer_changed)
+        self.layer_list.currentItemChanged.connect(
+            lambda it, _old: self.on_layer_changed(
+                it.data(Qt.ItemDataRole.UserRole) if it else None))
         v.addWidget(self.layer_list)
-        hint = QLabel("'main' is what happens normally. Extra layers are "
-                      "sets of remaps that only apply while you hold a key "
-                      "(like Hypershift).")
+        hint = QLabel("Normal is what your keys do by themselves. Other "
+                      "layers only work while you hold a key.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: gray;")
         v.addWidget(hint)
@@ -3748,7 +4460,7 @@ class MainWindow(QMainWindow):
         self.keypad.layerChanged.connect(self.on_keypad_layer)
         self.keypad.editRequested.connect(self.edit_key)
         self.keypad.clearRequested.connect(self.clear_key)
-        self.view_tabs.addTab(self.keypad, "Keypad")
+        self.view_tabs.addTab(self.keypad, "Picture")
         list_page = QWidget()
         right = QVBoxLayout(list_page)
         right.setContentsMargins(0, 6, 0, 0)
@@ -3777,18 +4489,23 @@ class MainWindow(QMainWindow):
         r.addStretch(1)
         right.addLayout(r)
         self.view_tabs.addTab(list_page, "List")
+        # the picture has its own layer tabs, so only the list needs a title
+        self.layer_title.hide()
+        self.view_tabs.currentChanged.connect(
+            lambda i: self.layer_title.setVisible(i == 1))
         h.addLayout(outer, 1)
-        self.tabs.addTab(page, "Bindings")
+        self.tabs.addTab(page, "Keypad")
 
         # raw tab
         self.raw = QPlainTextEdit()
         self.raw.setFont(mono_font())
         self.raw.textChanged.connect(self._raw_changed)
-        self.tabs.addTab(self.raw, "Raw text")
         self.dpi_tab = DpiTab(get_bind=self.main_bind,
                               edit_key=self.edit_main_key,
                               get_ids=lambda: allowed_ids(self.sections))
-        self.tabs.addTab(self.dpi_tab, "Mouse DPI")
+        self.tabs.addTab(self.dpi_tab, "Mouse")
+        self.tabs.addTab(self.raw, "Config text")
+        self.tabs.setTabVisible(self.tabs.indexOf(self.raw), False)
         self.tabs.currentChanged.connect(self.on_tab_changed)
 
     def _build_monitor_dock(self):
@@ -3834,6 +4551,11 @@ class MainWindow(QMainWindow):
 
         dock.setWidget(w)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+        dock.setVisible(bool(self.settings.get("monitor", False)))
+        self.monitor_act.setChecked(dock.isVisibleTo(self))
+        self.monitor_act.toggled.connect(self.show_monitor)
+        self.monitor_dock = dock
+        dock.installEventFilter(self)
 
         self.monitor.line.connect(self.mon_log.appendPlainText)
         self.monitor.device.connect(self.on_device_seen)
@@ -3843,6 +4565,25 @@ class MainWindow(QMainWindow):
         self.monitor.pausedChanged.connect(self.on_paused_changed)
         self.monitor.problem.connect(
             lambda msg: QMessageBox.information(self, "keyd-gui", msg))
+
+    def eventFilter(self, obj, ev):
+        # the dock's own close button
+        if obj is self.monitor_dock and ev.type() == QEvent.Type.Close:
+            self.monitor_act.setChecked(False)
+        return super().eventFilter(obj, ev)
+
+    def show_monitor(self, on):
+        self.monitor_dock.setVisible(on)
+        self.settings["monitor"] = on
+        save_settings(self.settings)
+
+    def show_raw(self, on):
+        i = self.tabs.indexOf(self.raw)
+        if not on and self.tabs.currentIndex() == i:
+            self.tabs.setCurrentIndex(0)
+        self.tabs.setTabVisible(i, on)
+        if on:
+            self.tabs.setCurrentIndex(i)
 
     def on_paused_changed(self, paused):
         self.pause_banner.setVisible(paused)
@@ -3858,18 +4599,29 @@ class MainWindow(QMainWindow):
         for f in files:
             self.file_combo.addItem(f.name, str(f))
         self.file_combo.blockSignals(False)
+        self.show_file_combo()
         if files:
             default = CONFIG_DIR / "default.conf"
             target = select or str(default if default in files else files[0])
             self.file_combo.setCurrentIndex(max(self.file_combo.findData(target), 0))
             self.load_file(self.file_combo.currentData())
         else:
-            self.path = None
-            self.sections = parse_config(DEFAULT_TEMPLATE)
-            self.dirty = False
-            self.refresh_all()
-            self.statusBar().showMessage(
-                "No config files in /etc/keyd yet. Use New file...")
+            # nothing there yet: start one, so Save & Apply just works
+            path = str(CONFIG_DIR / "default.conf")
+            self.file_combo.addItem("default.conf", path)
+            self.start_new(path)
+
+    def show_file_combo(self):
+        many = self.file_combo.count() > 1
+        self.file_combo.setVisible(many)
+        self.file_label.setVisible(many)
+
+    def start_new(self, path):
+        self.path = path
+        self.sections = parse_config(DEFAULT_TEMPLATE)
+        self.current_layer = "main"
+        self.set_saved(None, forget_undo=True)
+        self.refresh_all()
 
     def load_file(self, path):
         self.path = path
@@ -3886,10 +4638,10 @@ class MainWindow(QMainWindow):
                 return
             text = r.stdout
         self.sections = parse_config(text)
-        self.dirty = False
+        self.raw_edited = False
         self.current_layer = "main"
+        self.set_saved(serialize(self.sections), forget_undo=True)
         self.refresh_all()
-        self.update_title()
 
     def on_file_chosen(self, _index):
         new_path = self.file_combo.currentData()
@@ -3926,17 +4678,15 @@ class MainWindow(QMainWindow):
             return
         self.file_combo.addItem(name, path)
         self.file_combo.setCurrentIndex(self.file_combo.count() - 1)
-        self.path = path
-        self.sections = parse_config(DEFAULT_TEMPLATE)
-        self.current_layer = "main"
-        self.refresh_all()
-        self.mark_dirty()
+        self.show_file_combo()
+        self.start_new(path)
 
     def confirm_discard(self):
         if not self.dirty:
             return True
         r = QMessageBox.question(self, "Unsaved changes",
-                                 "Discard your unsaved changes?")
+                                 "You have changes that aren't saved. Throw "
+                                 "them away?")
         return r == QMessageBox.StandardButton.Yes
 
     # ---- refreshing views ------------------------------------------------
@@ -3949,23 +4699,30 @@ class MainWindow(QMainWindow):
         self.refresh_ids()
         self.refresh_layers()
         self.refresh_table()
-        if self.tabs.currentIndex() == 1:
+        if self.tabs.currentWidget() is self.raw:
             self._set_raw_from_model()
 
     def refresh_ids(self):
         self.ids_list.clear()
+        here = connected_devices()
         sec = find_section(self.sections, "ids")
         if sec:
             for l in sec.lines:
                 if l[0] == "id":
-                    self.ids_list.addItem(l[1])
+                    it = QListWidgetItem(device_label(l[1], here))
+                    it.setData(Qt.ItemDataRole.UserRole, l[1])
+                    it.setToolTip(f"ID: {l[1]}")
+                    self.ids_list.addItem(it)
 
     def refresh_layers(self):
         names = ["main"] + [s.name for s in self.sections
                             if s.name not in (None, "ids", "main")]
         self.layer_list.blockSignals(True)
         self.layer_list.clear()
-        self.layer_list.addItems(names)
+        for n in names:
+            it = QListWidgetItem(layer_label(n))
+            it.setData(Qt.ItemDataRole.UserRole, n)
+            self.layer_list.addItem(it)
         if self.current_layer not in names:
             self.current_layer = "main"
         self.layer_list.setCurrentRow(names.index(self.current_layer))
@@ -3989,10 +4746,10 @@ class MainWindow(QMainWindow):
         opts = self.current_layer == "global"
         self.table.setHorizontalHeaderLabels(
             ["Setting", "Value", ""] if opts
-            else ["Key on device", "keyd action", "What it does"])
+            else ["Key", "In the config", "What it does"])
         self.layer_title.setText(
-            f"<b>[{self.current_layer}]</b>"
-            + ("  (global options)" if opts else ""))
+            f"<b>{html.escape(layer_label(self.current_layer))}</b>"
+            + ("  (keyd's own settings)" if opts else ""))
         self.refresh_keypad()
 
     def refresh_keypad(self):
@@ -4028,7 +4785,7 @@ class MainWindow(QMainWindow):
         sec = find_section(self.sections, self.current_layer)
         line = next((l for l in (sec.lines if sec else [])
                      if l[0] == "bind" and l[1] == key), None)
-        dlg = self._dialog(key, line[2] if line else "")
+        dlg = self._dialog(key, line[2] if line else "", key_known=True)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         new_key, action = dlg.values()
@@ -4058,22 +4815,257 @@ class MainWindow(QMainWindow):
             self.current_layer = name
             self.refresh_table()
 
+    # ---- unsaved changes and undo -----------------------------------------
+
+    def set_saved(self, text, forget_undo=False):
+        """text is what's on disk now (None: the file doesn't exist yet)."""
+        self.saved_text = text
+        if forget_undo:
+            self.undo_stack, self.redo_stack = [], []
+            self.snap = (serialize(self.sections), self.current_layer)
+        self.update_dirty()
+
     def mark_dirty(self):
-        self.dirty = True
+        """Call after every change to self.sections."""
+        now = (serialize(self.sections), self.current_layer)
+        if now[0] != self.snap[0]:
+            self.undo_stack.append(self.snap)
+            self.redo_stack.clear()
+        self.snap = now
+        self.update_dirty()
+
+    def update_dirty(self):
+        text = serialize(parse_config(self.raw.toPlainText())
+                         if self.raw_edited else self.sections)
+        self.dirty = text != self.saved_text
+        if self.saved_text is None:
+            self.save_text.setText("New config, not saved yet")
+            self.save_text.setToolTip("")
+        elif self.dirty:
+            what = config_changes(self.saved_text, text)
+            self.save_text.setText(
+                "1 change not saved yet" if len(what) == 1
+                else f"{len(what)} changes not saved yet")
+            self.save_text.setToolTip("\n".join(
+                what[:15] + (["..."] if len(what) > 15 else [])))
+        self.save_bar.setVisible(self.dirty)
+        self.update_undo()
         self.update_title()
+
+    def update_undo(self):
+        mouse = self.tabs.currentWidget() is self.dpi_tab
+        self.undo_btn.setEnabled(
+            self.dpi_tab.buttons.undo is not None if mouse
+            else bool(self.undo_stack))
+        self.redo_btn.setEnabled(not mouse and bool(self.redo_stack))
+
+    def _go_to(self, source, target):
+        if self.raw_edited or not source:
+            return
+        target.append(self.snap)
+        layer = self.snap[1]        # show where the change was
+        self.snap = source.pop()
+        self.sections = parse_config(self.snap[0])
+        self.current_layer = layer
+        self.update_dirty()
+        self.refresh_all()
+
+    def undo(self):
+        if self.tabs.currentWidget() is self.dpi_tab:
+            self.dpi_tab.buttons.undo_last()
+            self.update_undo()
+        else:
+            self._go_to(self.undo_stack, self.redo_stack)
+
+    def redo(self):
+        if self.tabs.currentWidget() is not self.dpi_tab:
+            self._go_to(self.redo_stack, self.undo_stack)
+
+    def replace_config(self, sections):
+        """Swap in a whole config as one change that can be undone."""
+        self.sections = sections
+        self.raw_edited = False
+        self.current_layer = "main"
+        self.mark_dirty()
+        self.refresh_all()
+
+    def discard(self):
+        self.replace_config(parse_config(self.saved_text
+                                         or DEFAULT_TEMPLATE))
 
     def update_title(self):
         name = Path(self.path).name if self.path else "(no file)"
         self.setWindowTitle(
             f"keyd-gui {APP_VERSION} - {name}{' *' if self.dirty else ''}")
 
+    # ---- presets, backup, health check ------------------------------------
+
+    def fill_preset_menu(self):
+        m, presets = self.preset_menu, load_presets()
+        m.clear()
+        now = serialize(self.sections)
+        for name in sorted(presets, key=str.lower):
+            a = m.addAction(name, lambda n=name: self.use_preset(n))
+            a.setCheckable(True)
+            a.setChecked(serialize(with_devices_of(
+                presets[name], self.sections)) == now)
+        if not presets:
+            m.addAction("No presets yet").setEnabled(False)
+        m.addSeparator()
+        m.addAction("Save the current remaps as a preset...",
+                    self.save_preset)
+        if presets:
+            dm = m.addMenu("Delete a preset")
+            for name in sorted(presets, key=str.lower):
+                dm.addAction(name, lambda n=name: self.delete_preset(n))
+
+    def use_preset(self, name):
+        text = load_presets().get(name)
+        if text is None or not self.confirm_discard():
+            return
+        self.replace_config(with_devices_of(text, self.sections))
+        self.statusBar().showMessage(f"Switched to {name}.", 5000)
+        if self.dirty:
+            self.save()
+
+    def save_preset(self):
+        name, ok = QInputDialog.getText(self, "Save a preset",
+                                        "Name (for example Gaming):")
+        name = name.strip()
+        if not ok or not name:
+            return
+        presets = load_presets()
+        if name in presets and QMessageBox.question(
+                self, "Save a preset", f"Replace the preset \"{name}\"?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        presets[name] = serialize(self.sections)
+        try:
+            save_presets(presets)
+        except OSError as exc:
+            QMessageBox.warning(self, "keyd-gui", f"Couldn't save it: {exc}")
+            return
+        self.statusBar().showMessage(f"Preset \"{name}\" saved.", 5000)
+
+    def delete_preset(self, name):
+        if QMessageBox.question(
+                self, "Delete a preset", f"Delete the preset \"{name}\"? "
+                "Your current remaps stay as they are.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        presets = load_presets()
+        presets.pop(name, None)
+        try:
+            save_presets(presets)
+        except OSError as exc:
+            QMessageBox.warning(self, "keyd-gui", f"Couldn't delete it: "
+                                                  f"{exc}")
+
+    def health_check(self):
+        HealthDialog(self).exec()
+
+    def open_mouse(self):
+        """The mouse's own settings, or None. Close it when done."""
+        path = MouseHid.find()
+        return MouseHid(path) if path else None
+
+    def backup(self):
+        fn, _ = QFileDialog.getSaveFileName(
+            self, "Back up everything", str(
+                Path.home() / time.strftime("keyd-gui-backup-%Y-%m-%d.json")),
+            "Backups (*.json)")
+        if not fn:
+            return
+        hid = None
+        try:
+            hid = self.open_mouse()
+            data = make_backup(Path(self.path or "default.conf").name,
+                               serialize(self.sections), hid)
+            Path(fn).write_text(json.dumps(data, indent=2) + "\n")
+        except OSError as exc:
+            QMessageBox.warning(self, "keyd-gui",
+                                f"The backup wasn't made: {exc}")
+            return
+        finally:
+            if hid:
+                hid.close()
+        QMessageBox.information(
+            self, "Backup made",
+            "Saved your keypad remaps, taught keys, presets"
+            + (", mouse buttons and DPI steps" if hid else "") + ".\n\n" + fn
+            + ("" if hid else "\n\nThe mouse wasn't found, so its buttons "
+               "and DPI steps are not in this backup."))
+
+    def restore(self):
+        fn, _ = QFileDialog.getOpenFileName(
+            self, "Restore a backup", str(Path.home()), "Backups (*.json)")
+        if not fn:
+            return
+        try:
+            data = read_backup(fn)
+        except ValueError as exc:
+            QMessageBox.warning(self, "keyd-gui", str(exc))
+            return
+        dlg = RestoreDialog(self, data, MouseHid.find() is not None)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.apply_backup(data, dlg.wants)
+
+    def apply_backup(self, data, wants):
+        done, failed = [], []
+        if wants("config"):
+            self.replace_config(parse_config(data["text"]))
+            done.append("Keypad remaps" + (" (press Save & Apply to use them)"
+                                           if self.dirty else ""))
+        try:
+            if wants("taught"):
+                m = {**load_kp_layout(), **data["taught"]}
+                save_kp_layout(m)
+                self.keypad.key_map.update(m)
+                self.refresh_keypad()
+                done.append("Taught keys")
+            if wants("presets"):
+                save_presets({**load_presets(), **data["presets"]})
+                done.append("Presets")
+        except OSError as exc:
+            failed.append(f"Couldn't save some settings: {exc}")
+        if wants("mouse"):
+            hid = None
+            try:
+                hid = self.open_mouse()
+                if not hid:
+                    raise OSError("the mouse isn't plugged in")
+                n = restore_mouse(hid, data["mouse"])
+                done.append(f"Mouse ({n} change{'s' * (n != 1)})")
+            except OSError as exc:
+                failed.append(f"Mouse: {exc}")
+            finally:
+                if hid:
+                    hid.close()
+            if self.tabs.currentWidget() is self.dpi_tab:
+                self.dpi_tab.refresh()
+        text = ("Put back:\n  " + "\n  ".join(done)) if done else ""
+        if failed:
+            QMessageBox.warning(self, "Restore a backup", "\n\n".join(
+                [*failed, *([text] if text else [])]))
+        elif done:
+            QMessageBox.information(self, "Restore a backup", text)
+
     # ---- editing: devices & layers ---------------------------------------
 
     def add_id(self):
-        text, ok = QInputDialog.getText(
-            self, "Add device", "Device ID (e.g. 1532:0244) or *")
-        if ok and text.strip():
-            self.add_device_id(text.strip())
+        here = connected_devices()
+        have = {l[1] for l in ensure_ids(self.sections).lines
+                if l[0] == "id"}
+        names = {f"{n}  ({d})": d for d, n in sorted(
+            here.items(), key=lambda x: x[1].lower()) if d not in have}
+        if "*" not in have:
+            names["All keyboards"] = "*"
+        text, ok = QInputDialog.getItem(
+            self, "Add a device", "Pick a device that's plugged in, or type "
+            "its ID:", list(names), 0, True)
+        text = names.get(text, text.strip())
+        if ok and text:
+            self.add_device_id(text)
 
     def add_device_id(self, did):
         sec = ensure_ids(self.sections)
@@ -4097,7 +5089,7 @@ class MainWindow(QMainWindow):
         if not item or not sec:
             return
         for l in sec.lines:
-            if l[0] == "id" and l[1] == item.text():
+            if l[0] == "id" and l[1] == item.data(Qt.ItemDataRole.UserRole):
                 sec.lines.remove(l)
                 break
         self.mark_dirty()
@@ -4122,12 +5114,13 @@ class MainWindow(QMainWindow):
         name = self.current_layer
         if name in ("main", "global"):
             QMessageBox.information(self, "keyd-gui",
-                                    f"[{name}] can't be removed here.")
+                                    f"{layer_label(name)} can't be removed.")
             return
         r = QMessageBox.question(
             self, "keyd-gui",
-            f"Remove layer [{name}] and all its bindings?\n"
-            "Bindings that reference it will need updating.")
+            f"Remove the {layer_label(name)} layer and all its remaps?\n"
+            "Keys that switch to it will need changing. (You can undo "
+            "this.)")
         if r != QMessageBox.StandardButton.Yes:
             return
         self.sections = [s for s in self.sections if s.name != name]
@@ -4137,11 +5130,12 @@ class MainWindow(QMainWindow):
 
     # ---- editing: bindings -----------------------------------------------
 
-    def _dialog(self, key="", action=""):
+    def _dialog(self, key="", action="", key_known=False):
         return BindingDialog(
             self, self.monitor, self.key_names, self.layer_names(), key,
             action, allowed_ids(self.sections),
-            option_mode=(self.current_layer == "global"))
+            option_mode=(self.current_layer == "global"),
+            layer=self.current_layer, key_known=key_known)
 
     def add_binding(self):
         dlg = self._dialog()
@@ -4239,27 +5233,31 @@ class MainWindow(QMainWindow):
         if self._loading_raw:
             return
         self.raw_edited = True
-        self.mark_dirty()
+        self.update_dirty()
 
-    def on_tab_changed(self, idx):
-        if idx == 1:
+    def on_tab_changed(self, _idx):
+        page = self.tabs.currentWidget()
+        if page is self.raw:
             self._set_raw_from_model()
         elif self.raw_edited:
-            self.sections = parse_config(self.raw.toPlainText())
-            self.raw_edited = False
+            self.take_raw()
             self.refresh_all()
-        if idx == 2:
+        if page is self.dpi_tab:
             self.dpi_tab.refresh()
+        self.update_undo()
+
+    def take_raw(self):
+        """Use what was typed on the Config text page."""
+        self.sections = parse_config(self.raw.toPlainText())
+        self.raw_edited = False
+        self.mark_dirty()
 
     # ---- saving ----------------------------------------------------------
 
     def save(self):
-        if self.tabs.currentIndex() == 1 and self.raw_edited:
-            self.sections = parse_config(self.raw.toPlainText())
-            self.raw_edited = False
-        if not self.path:
-            QMessageBox.information(self, "keyd-gui",
-                                    "Create a file first with New file...")
+        if self.raw_edited:
+            self.take_raw()
+        if not self.dirty or not self.save_btn.isEnabled():
             return
         if not self.offer_modifier_fix():
             return
@@ -4285,7 +5283,7 @@ class MainWindow(QMainWindow):
 
         self.save_btn.setEnabled(False)
         self.run_priv(["sh", "-c", SAVE_SCRIPT, "sh", tmp, self.path],
-                      lambda code, out: self._saved(code, out, tmp))
+                      lambda code, out: self._saved(code, out, tmp, text))
 
     def offer_modifier_fix(self):
         """keyd warns when a key is assigned straight to a modifier key
@@ -4317,6 +5315,7 @@ class MainWindow(QMainWindow):
         if r == QMessageBox.StandardButton.Yes:
             for _n, l in found:
                 l[2] = f"layer({MOD_KEY_TO_LAYER[l[2]]})"
+            self.mark_dirty()
             self.refresh_table()
         return True
 
@@ -4331,7 +5330,7 @@ class MainWindow(QMainWindow):
             return None
         return out or "keyd rejected this config."
 
-    def _saved(self, code, out, tmp):
+    def _saved(self, code, out, tmp, text):
         try:
             os.unlink(tmp)
         except OSError:
@@ -4340,10 +5339,11 @@ class MainWindow(QMainWindow):
         if code == 0:
             self.statusBar().showMessage(
                 "Saved and applied." + (f"  {out}" if out else ""), 8000)
-            self.refresh_files(select=self.path)
+            self.set_saved(text)
             self.update_service_status()
         elif code in (126, 127):
-            self.statusBar().showMessage("Cancelled (not authorised).", 5000)
+            self.statusBar().showMessage(
+                "Not saved: the password wasn't entered.", 8000)
         else:
             QMessageBox.critical(self, "Save failed",
                                  out or f"Exit code {code}")
@@ -4373,7 +5373,7 @@ class MainWindow(QMainWindow):
         self._procs.append(p)
         p.start("pkexec", args)
 
-    def service(self, action):
+    def service(self, action, then=None):
         args = ["systemctl"]
         args += ["enable", "--now"] if action == "enable" else [action]
         args.append("keyd")
@@ -4381,9 +5381,15 @@ class MainWindow(QMainWindow):
         def done(code, out):
             self.update_service_status()
             if code == 0:
-                self.statusBar().showMessage(f"keyd: {action} OK", 5000)
+                self.statusBar().showMessage({
+                    "start": "keyd is running.", "stop": "keyd is stopped.",
+                    "restart": "keyd restarted.",
+                    "enable": "keyd will start with the computer.",
+                }[action], 5000)
             elif code not in (126, 127):
                 QMessageBox.warning(self, "keyd-gui", out or f"Exit {code}")
+            if then:
+                then()
 
         self.run_priv(args, done)
 
@@ -4417,6 +5423,7 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("keyd-gui")
+    apply_theme(app)
     if not shutil.which("keyd"):
         QMessageBox.critical(None, "keyd-gui",
                              "keyd isn't installed.\n\n"

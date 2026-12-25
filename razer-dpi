@@ -3,8 +3,13 @@
 
 Usage:  razer-dpi up      (next higher DPI stage)
         razer-dpi down    (next lower DPI stage)
+        razer-dpi popup on|off|status
+                          (popup whenever the DPI changes, from login on)
+        razer-dpi watch   (what "popup on" runs in the background)
 
-Only needed when your mouse's DPI buttons send keys (like F22 / F23). If they
+Popups need a Basilisk V3, which is asked for its DPI a few times a second.
+
+up / down are only needed when your mouse's DPI buttons send keys (like F22 / F23). If they
 are set to "Next / Previous DPI step", the mouse does it all by itself.
 
 Basilisk V3: talks to the mouse directly, uses the DPI steps saved in the
@@ -21,7 +26,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.4"
+VERSION = "1.6"
 STAGES = [400, 800, 1600, 3200, 6400]
 
 
@@ -88,6 +93,14 @@ class MouseHid:
                     raise OSError("the mouse refused the command")
         raise OSError("the mouse didn't answer")
 
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def active_profile(self):
+        return self._command(5, 0x84, 1)[0]
+
     def stages(self, profile):
         a = self._command(4, 0x86, 0x26, bytes([profile]), echo=1)
         return [a[4 + i * 7] << 8 | a[5 + i * 7]
@@ -131,11 +144,30 @@ def load_stages():
         return list(STAGES)
 
 
-def notify(msg):
+def runtime_file(name):
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / name
+
+
+def notify(msg, title="Razer DPI"):
+    """Show a popup. Quick changes update the popup that's still open,
+    because KDE blocks lots of separate ones in a row. Once it has closed we
+    need a new one: KDE accepts updates to a closed popup but shows nothing.
+    """
+    memo = runtime_file("razer-dpi-popup.id")
     try:
-        subprocess.run(["notify-send", "-a", "Razer DPI", "-t", "1500",
-                        "Razer DPI", msg], check=False)
-    except FileNotFoundError:
+        age = time.time() - memo.stat().st_mtime
+        last = str(int(memo.read_text())) if 0 <= age < 1.3 else "0"
+    except (OSError, ValueError):
+        last = "0"
+    try:
+        out = subprocess.run(
+            ["notify-send", "-a", "Razer DPI", "-i", "input-mouse",
+             "-t", "1500", "-h", "boolean:transient:true", "-p", "-r", last,
+             title, msg], check=False, capture_output=True, text=True,
+            timeout=5).stdout.strip()
+        if out.isdigit():
+            memo.write_text(out)
+    except (OSError, subprocess.TimeoutExpired):
         pass
 
 
@@ -151,6 +183,108 @@ def next_stage(stages, current, direction):
         return higher[0] if higher else stages[-1]
     lower = [s for s in stages if s < current]
     return lower[-1] if lower else stages[0]
+
+
+# ---- popups when the DPI changes ------------------------------------------
+
+UNIT = "razer-dpi-popup.service"
+UNIT_TEXT = """[Unit]
+Description=Popup when the mouse's DPI changes (razer-dpi)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart="{exe}" watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
+"""
+COLORS = {1: "white", 2: "red", 3: "green", 4: "blue", 5: "cyan"}
+
+
+def watch_lock():
+    """Held while the watcher runs. None if another one already has it."""
+    f = open(runtime_file("razer-dpi-watch.lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
+def popup_text(dpi, stages, profile, new_profile):
+    """(title, text) for a popup."""
+    title = f"{dpi} DPI"
+    if new_profile:
+        text = f"Switched to profile {profile} ({COLORS.get(profile, '?')})"
+        if profile != 1:
+            text += ". Polychromatic only works on profile 1."
+        return title, text
+    if dpi in stages:
+        return title, f"Step {stages.index(dpi) + 1} of {len(stages)}"
+    return title, "Not one of your steps"
+
+
+def watch():
+    lock = watch_lock()
+    if not lock:
+        print("razer-dpi is already watching.")
+        return
+    mouse = last = None
+    while True:
+        try:
+            if mouse is None:
+                path = MouseHid.find()
+                if not path:
+                    time.sleep(3)
+                    continue
+                mouse = MouseHid(path)
+                last = None         # don't pop up for just plugging it in
+            now = (mouse.active_profile(), mouse.dpi[0])
+            if last and now != last:
+                title, text = popup_text(now[1], mouse.stages(0), now[0],
+                                         now[0] != last[0])
+                notify(text, title)
+                print(f"profile {now[0]}: {title} - {text}", flush=True)
+            last = now
+            time.sleep(0.2)
+        except OSError:             # unplugged, asleep, or not ready yet
+            if mouse:
+                mouse.close()
+            mouse = None
+            time.sleep(3)
+
+
+def popup(what):
+    def ctl(*args):
+        return subprocess.run(["systemctl", "--user", *args],
+                              capture_output=True, text=True)
+    unit = Path(os.environ.get("XDG_CONFIG_HOME")
+                or os.path.expanduser("~/.config")) / "systemd/user" / UNIT
+    if what == "status":
+        on = ctl("is-active", UNIT).stdout.strip() == "active"
+        print("on" if on else "off")
+        return
+    if what == "off":
+        ctl("disable", "--now", UNIT)
+        if unit.exists():
+            unit.unlink()
+        ctl("daemon-reload")
+        print("DPI popups are off.")
+        return
+    if not MouseHid.find():
+        sys.exit("DPI popups need a Razer Basilisk V3, and none was found.")
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text(UNIT_TEXT.format(exe=os.path.abspath(sys.argv[0])))
+    ctl("daemon-reload")
+    ctl("enable", UNIT)
+    r = ctl("restart", UNIT)
+    if r.returncode:
+        sys.exit("Couldn't start the DPI popups: " + r.stderr.strip())
+    print("DPI popups are on, and will start by themselves when you log in.")
 
 
 def openrazer_mice():
@@ -178,6 +312,11 @@ def main():
     if len(sys.argv) == 2 and sys.argv[1] in ("--version", "-V"):
         print(f"razer-dpi {VERSION}")
         return
+    if sys.argv[1:] == ["watch"]:
+        return watch()
+    if len(sys.argv) == 3 and sys.argv[1] == "popup" \
+            and sys.argv[2] in ("on", "off", "status"):
+        return popup(sys.argv[2])
     if len(sys.argv) != 2 or sys.argv[1] not in ("up", "down"):
         print(__doc__)
         sys.exit(2)
@@ -210,7 +349,11 @@ def main():
                          f"still says {now}.")
         except OSError as exc:
             fail(f"{dev.name}: {exc}")
-        notify(f"{dev.name}: {target} DPI")
+        lock = watch_lock()
+        if lock or target == current or not isinstance(dev, MouseHid):
+            notify(dev.name, f"{target} DPI")   # else the watcher does it
+        if lock:
+            lock.close()
         print(f"{dev.name}: {current} -> {target}")
 
 

@@ -28,7 +28,7 @@ if [ "${#missing[@]}" -gt 0 ]; then
 fi
 python3 -c "import openrazer.client" 2>/dev/null || {
     echo
-    echo "Note: python-openrazer isn't installed. The Mouse DPI tab and the"
+    echo "Note: python-openrazer isn't installed. The Mouse tab and the"
     echo "razer-dpi command need it (install 'python-openrazer' from the AUR)."
 }
 
@@ -45,9 +45,15 @@ fi
 command -v update-desktop-database >/dev/null 2>&1 \
     && update-desktop-database "$APPDIR" 2>/dev/null || true
 
+# If DPI popups are on, restart them so they use the new version.
+if [ "$(razer-dpi popup status 2>/dev/null)" = "on" ]; then
+    razer-dpi popup on >/dev/null || true
+fi
+
 echo
 echo "Done. Installed version $(cat VERSION)."
 echo "  - Open it from your app menu (search 'keyd GUI') or run: keyd-gui"
 echo "  - Check versions any time:  razer-dpi --version   (the app's title bar"
 echo "    shows its version too)"
+echo "  - Popup when the DPI changes (Basilisk V3):  razer-dpi popup on"
 echo "Your keyd config and DPI steps are not touched by installing."
