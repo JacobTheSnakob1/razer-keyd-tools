@@ -29,6 +29,8 @@ It's meant for people who don't want to edit config files by hand: click a key o
 - A picture of the mouse showing what the DPI up/down and clutch buttons do. Click them to use them, or to change what the clutch does.
 - The current DPI, Slower/Faster buttons, and a slider to try any speed.
 - Your DPI steps shown as cards: click one to switch to it, type to change it, add or remove steps. They are saved instantly and shared with `razer-dpi`.
+- **Basilisk V3 only:** reads the mouse's own memory. It shows the onboard profile in use, polling rate, and whether Polychromatic and keyd Hypershift will work, and saves DPI steps on the mouse.
+- **Basilisk V3 only:** a **Buttons** view that shows what every button does on each onboard profile. Click one to change it: send a key, mouse click, DPI step, sniper, media key and more. Green buttons send a key to Linux; grey ones are handled inside the mouse.
 
 **Capturing keys while keyd is running.** keyd takes exclusive control of the devices it remaps, so no other program can see their real key presses. When you Capture or Teach, the app pauses keyd for a moment (you'll see an orange bar) and starts it again as soon as you finish, cancel or close the app, or after 15 minutes at the latest.
 
@@ -56,16 +58,23 @@ Run it as your normal user, not with sudo; it asks for your password only when i
 
 ## Using mouse buttons for DPI
 
-Many Razer mice change DPI in firmware, so Linux never sees those buttons. One setup that works:
+Many Razer mice change DPI in firmware, so Linux never sees those buttons. That's fine: they keep working by themselves. You only need the steps below if you want a popup, or want to use the buttons for something else.
 
-1. In the mouse's own settings, make the DPI up/down buttons send **F22** and **F23** (and the DPI clutch **F24**).
+1. Make the DPI up/down buttons send **F22** and **F23**. On a Basilisk V3, use Mouse DPI → Buttons; on other mice, use Synapse on Windows.
 2. Add desktop shortcuts: F22 runs `razer-dpi up`, F23 runs `razer-dpi down`. In KDE this is System Settings → Keyboard → Shortcuts → Add New → Command or Script.
-3. To use F24 as a Hypershift key, add the mouse's ID to the same keyd config as the keypad and bind `f24 = layer(hypershift)`.
+
+**Hypershift on the DPI clutch:** make the clutch send **F24**, add the mouse's ID to the same keyd config as the keypad and bind `f24 = layer(hypershift)`. `keyd monitor` won't show F24 while keyd is running, because keyd catches it.
+
+## Onboard profiles
+
+The Basilisk V3 stores up to five profiles, and the button underneath switches between them. OpenRazer (and so Polychromatic) only writes to profile 1. If the mouse is on another profile, their DPI and lighting changes appear to do nothing. The Mouse DPI page warns you when that's the case.
+
+Button changes are saved on the mouse, so they also apply in Windows, and Synapse may overwrite them. The left button is locked, and the original assignments are kept in `~/.config/keyd-gui/mouse-buttons-backup.json`.
 
 ## Files the tools use
 
 - keyd config: `/etc/keyd/*.conf`
-- DPI steps: `~/.config/razer-dpi/stages.json`
+- DPI steps: `~/.config/razer-dpi/stages.json` (and on the mouse itself for the Basilisk V3)
 - Taught keypad layout and app settings: `~/.config/keyd-gui/`
 - Background picture: `~/.local/share/keyd-gui/mascot.png`
 
@@ -73,6 +82,11 @@ Many Razer mice change DPI in firmware, so Linux never sees those buttons. One s
 
 - keyd can't remap the scroll wheel; it's drawn only for reference.
 - The Tartarus Pro's analog features (actuation point, analog mode) aren't supported by any Linux tool.
+- Mouse profiles and button changes only work on the Basilisk V3 (`1532:0099`). Other mice get DPI control through OpenRazer.
+
+## Credits
+
+The Basilisk V3 button command was worked out by [razerqdhid](https://github.com/geezmolycos/razerqdhid) (MIT). No code from it is used here.
 
 ## License
 

@@ -1,11 +1,11 @@
-razer-keyd-tools 1.3
+razer-keyd-tools 1.4
 ====================
 
 What this is
   keyd-gui   A point-and-click editor for keyd key remaps (Tartarus Pro
              Hypershift layer, etc.) plus a "Mouse DPI" tab.
   razer-dpi  A small command that steps your Razer mouse's DPI up or down.
-             Bind it to keys (for example F22 = up, F23 = down) in
+             Only needed if your DPI buttons send keys. Bind it to keys (for example F22 = up, F23 = down) in
              KDE System Settings > Keyboard > Shortcuts > Add New >
              Command or Script:
                  /usr/local/bin/razer-dpi up
@@ -26,18 +26,48 @@ The Keypad view (Bindings page)
   your hardware exactly. (Saved in ~/.config/keyd-gui/tartarus-layout.json)
 
 First time only
-  Open keyd GUI > Mouse DPI tab, type your DPI steps (e.g. 800, 1600,
-  2400, 3200) and click "Save steps". razer-dpi uses that same list.
+  Open keyd GUI > Mouse DPI tab and set your DPI steps on the cards at the
+  bottom. They are saved straight away.
+
+The mouse's profiles and buttons (Basilisk V3)
+  The mouse keeps up to 5 profiles in its own memory. The button underneath
+  switches between them. Polychromatic and OpenRazer only change profile 1,
+  so if the mouse is on another one, their settings seem to do nothing. The
+  Mouse DPI tab shows which profile you're on and warns you about this.
+  Mouse DPI tab > BUTTONS shows what every mouse button does and lets you
+  change it without Windows:
+    green = sends a key to Linux (keyd or a KDE shortcut decides)
+    grey  = done inside the mouse (works, but Linux never sees it)
+  For Hypershift, set "DPI shift (clutch)" to "Hypershift for keyd (sends
+  F24)" and have  f24 = layer(hypershift)  in your keyd config.
+  While keyd runs, `keyd monitor` does NOT show F24: keyd catches it to
+  switch layers. That's normal.
+  Changes are saved on the mouse, so they apply in Windows too, and Synapse
+  may overwrite them. The left button is locked for safety. "Undo last
+  change" and right-click > "Put back the original" are there if you need
+  them.
 
 Which version do I have?
   The keyd-gui title bar shows it.   razer-dpi --version
 
 Where your settings live (never touched by install or uninstall)
   keyd remaps   /etc/keyd/*.conf  (a .bak copy is made on every save)
-  DPI steps     ~/.config/razer-dpi/stages.json
+  DPI steps     on the mouse (Basilisk V3) and
+                ~/.config/razer-dpi/stages.json
+  Mouse buttons on the mouse. How they were before your first change:
+                ~/.config/keyd-gui/mouse-buttons-backup.json
 
 Uninstall
   bash uninstall.sh
+
+What's new in 1.4
+  The Mouse DPI page now reads the Basilisk V3's own memory:
+  - shows the profile in use, speed, polling rate, and whether Polychromatic
+    and keyd Hypershift will work, with a warning if you're not on profile 1
+  - new BUTTONS view: see and change what every button does, per profile
+  - DPI steps are saved on the mouse, so its own DPI buttons use them
+  Fixed: DPI changes being ignored when the mouse wasn't on profile 1.
+  Fixed: razer-dpi sometimes jumping to the slowest step.
 
 What's new in 1.3
   New Mouse DPI page in the same dark style as the Bindings page:

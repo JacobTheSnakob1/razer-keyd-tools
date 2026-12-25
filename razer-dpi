@@ -4,19 +4,120 @@
 Usage:  razer-dpi up      (next higher DPI stage)
         razer-dpi down    (next lower DPI stage)
 
-The DPI steps come from ~/.config/razer-dpi/stages.json (the Mouse DPI tab
-in keyd-gui writes it). If that file doesn't exist, STAGES below is used.
-Requires the openrazer daemon to be running (systemctl --user status
-openrazer-daemon) and the Python bindings (python-openrazer).
+Only needed when your mouse's DPI buttons send keys (like F22 / F23). If they
+are set to "Next / Previous DPI step", the mouse does it all by itself.
+
+Basilisk V3: talks to the mouse directly, uses the DPI steps saved in the
+mouse's current profile, and works on every profile.
+Other Razer mice: goes through the openrazer daemon (python-openrazer). The
+steps come from ~/.config/razer-dpi/stages.json, or STAGES below.
 """
+import fcntl
 import json
 import os
+import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-VERSION = "1.3"
+VERSION = "1.4"
 STAGES = [400, 800, 1600, 3200, 6400]
+
+
+class MouseHid:
+    """Talks to the mouse through /dev/hidraw* (same code as in keyd-gui)."""
+    name = "Razer Basilisk V3"
+    usb_id = "1532:0099"        # the only model this has been tested on
+    max_dpi = 26000
+    MAX_STAGES = 5
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CLOEXEC)
+
+    @classmethod
+    def find(cls):
+        """The /dev path of the mouse's settings interface, or None."""
+        want = ":" + cls.usb_id.upper() + "."
+        try:
+            for h in sorted(Path("/sys/class/hidraw").iterdir()):
+                dev = Path(os.path.realpath(h / "device"))
+                if want in dev.name.upper() \
+                        and dev.parent.name.endswith(":1.3"):
+                    return "/dev/" + h.name
+        except OSError:
+            pass
+        return None
+
+    # ---- talking to the mouse --------------------------------------------
+
+    def _send(self, report):
+        if self.fd is None:
+            raise OSError("the mouse isn't connected")
+        fcntl.ioctl(self.fd, 0xC0004806 | 91 << 16, b"\0" + report)
+
+    def _receive(self):
+        buf = bytearray(91)
+        fcntl.ioctl(self.fd, 0xC0004807 | 91 << 16, buf)
+        return bytes(buf[1:])
+
+    def _command(self, cls, cmd, size, args=b"", echo=0):
+        """Send one command and return its answer. OpenRazer uses the same
+        channel, so answers that belong to someone else are thrown away and
+        the command is sent again."""
+        r = bytearray(90)
+        r[1], r[5], r[6], r[7] = 0x1f, size, cls, cmd
+        r[8:8 + len(args)] = args
+        crc = 0
+        for b in r[2:88]:
+            crc ^= b
+        r[88] = crc
+        for _attempt in range(8):
+            self._send(bytes(r))
+            for _wait in range(15):
+                time.sleep(0.002)
+                a = self._receive()
+                if a[0] != 1:       # 1 = still busy
+                    break
+            if a[6] == cls and a[7] == cmd \
+                    and a[8:8 + echo] == bytes(args[:echo]):
+                if a[0] == 2:
+                    return a[8:8 + max(size, 1)]
+                if a[0] in (3, 5):
+                    raise OSError("the mouse refused the command")
+        raise OSError("the mouse didn't answer")
+
+    def stages(self, profile):
+        a = self._command(4, 0x86, 0x26, bytes([profile]), echo=1)
+        return [a[4 + i * 7] << 8 | a[5 + i * 7]
+                for i in range(min(a[2], self.MAX_STAGES))]
+
+    @property
+    def dpi(self):
+        a = self._command(4, 0x85, 7, b"\0", echo=1)
+        return a[1] << 8 | a[2], a[3] << 8 | a[4]
+
+    def _write_stages(self, profile, stages, active):
+        a = bytes([profile, active, len(stages)])
+        for i in range(self.MAX_STAGES):
+            n = stages[i] if i < len(stages) else 0
+            a += struct.pack(">BHHH", i + 1 if n else 0, n, n, 0)
+        self._command(4, 0x06, 0x26, a)
+
+    @dpi.setter
+    def dpi(self, value):
+        """Change the speed right now, on whichever profile is in use.
+        Slot 0 is the live setting, so nothing is saved to a profile."""
+        n = int(value[0])
+        stages = self.stages(0)
+        if n in stages:     # so the mouse's own DPI buttons carry on here
+            self._write_stages(0, stages, stages.index(n) + 1)
+        self._command(4, 0x05, 7, struct.pack(">BHHH", 0, n, n, 0))
+        time.sleep(0.02)
+        got = self.dpi[0]
+        if got != n:
+            raise OSError(f"asked for {n} DPI but the mouse still says {got}")
 
 
 def load_stages():
@@ -52,6 +153,27 @@ def next_stage(stages, current, direction):
     return lower[-1] if lower else stages[0]
 
 
+def openrazer_mice():
+    try:
+        from openrazer.client import DeviceManager
+    except ImportError:
+        fail("python-openrazer is not installed.")
+    try:
+        manager = DeviceManager()
+    except Exception as exc:
+        fail(f"Can't reach the OpenRazer daemon: {exc}")
+    return [d for d in manager.devices if d.type == "mouse" and d.has("dpi")]
+
+
+def read_dpi(dev):
+    for _try in range(5):
+        n = dev.dpi[0]
+        if n:           # OpenRazer sometimes answers 0 by mistake
+            return n
+        time.sleep(0.03)
+    fail(f"{dev.name}: couldn't read the current DPI.")
+
+
 def main():
     if len(sys.argv) == 2 and sys.argv[1] in ("--version", "-V"):
         print(f"razer-dpi {VERSION}")
@@ -61,28 +183,33 @@ def main():
         sys.exit(2)
     direction = sys.argv[1]
 
-    try:
-        from openrazer.client import DeviceManager
-    except ImportError:
-        fail("python-openrazer is not installed.")
-    try:
-        manager = DeviceManager()
-    except Exception as exc:
-        fail(f"Can't reach the OpenRazer daemon: {exc}")
-
-    mice = [d for d in manager.devices
-            if d.type == "mouse" and d.has("dpi")]
+    mice = []
+    path = MouseHid.find()
+    if path:
+        try:
+            mice = [MouseHid(path)]
+        except OSError:
+            pass        # no permission: try OpenRazer instead
+    mice = mice or openrazer_mice()
     if not mice:
         fail("No Razer mouse with DPI control found.")
 
-    wanted = load_stages()
     for dev in mice:
-        limit = getattr(dev, "max_dpi", None) or max(wanted)
-        stages = sorted(s for s in wanted if s <= limit) or [limit]
-        current = dev.dpi[0]
-        target = next_stage(stages, current, direction)
-        if target != current:
-            dev.dpi = (target, target)
+        try:
+            wanted = (sorted(set(dev.stages(0))) if isinstance(dev, MouseHid)
+                      else []) or load_stages()
+            limit = getattr(dev, "max_dpi", None) or max(wanted)
+            stages = sorted(s for s in wanted if s <= limit) or [limit]
+            current = read_dpi(dev)
+            target = next_stage(stages, current, direction)
+            if target != current:
+                dev.dpi = (target, target)
+                now = read_dpi(dev)
+                if now != target:
+                    fail(f"{dev.name}: asked for {target} DPI, but the mouse "
+                         f"still says {now}.")
+        except OSError as exc:
+            fail(f"{dev.name}: {exc}")
         notify(f"{dev.name}: {target} DPI")
         print(f"{dev.name}: {current} -> {target}")
 

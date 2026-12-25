@@ -7,15 +7,18 @@ reloads keyd. Includes a live key monitor so you can capture key names and
 device IDs by pressing keys instead of typing them.
 """
 
+import fcntl
 import html
 import json
 import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QProcess, Qt, QTimer, pyqtSignal
@@ -36,7 +39,7 @@ from PyQt6.QtGui import (QColor, QBrush, QFont, QFontMetricsF, QImage,
 from PyQt6.QtWidgets import (QButtonGroup, QFileDialog, QFrame,
                              QListWidgetItem, QSlider, QSpinBox)
 
-APP_VERSION = "1.3"
+APP_VERSION = "1.4"
 CONFIG_DIR = Path("/etc/keyd")
 DEFAULT_TEMPLATE = "[ids]\n*\n\n[main]\n"
 
@@ -1769,6 +1772,282 @@ class KeypadPanel(QWidget):
 # Mouse DPI page
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# The mouse's own memory (Basilisk V3)
+#
+# The mouse keeps up to five "onboard profiles", each with its own button
+# assignments and DPI steps. OpenRazer / Polychromatic only write to profile
+# 1, so when the mouse is on another profile their changes don't show up.
+# Here we talk to the mouse itself. The button command was worked out by the
+# razerqdhid project (https://github.com/geezmolycos/razerqdhid).
+# --------------------------------------------------------------------------
+
+PROFILE_COLOR = {1: "white", 2: "red", 3: "green", 4: "blue", 5: "cyan"}
+
+# button number in the mouse -> name
+MOUSE_BUTTONS = {
+    0x01: "Left button", 0x02: "Right button", 0x03: "Wheel click",
+    0x34: "Wheel tilt left", 0x35: "Wheel tilt right",
+    0x09: "Wheel up", 0x0a: "Wheel down",
+    0x6a: "DPI up button", 0x60: "DPI down button",
+    0x0f: "DPI shift (clutch)", 0x05: "Side button, front",
+    0x04: "Side button, back", 0x0e: "Button underneath",
+}
+FN_MOUSE = {1: "Left click", 2: "Right click", 3: "Middle click", 4: "Back",
+            5: "Forward", 9: "Scroll up", 10: "Scroll down",
+            0x68: "Scroll left", 0x69: "Scroll right"}
+FN_DPI = {1: "Next DPI step", 2: "Previous DPI step",
+          6: "Next DPI step (loops round)",
+          7: "Previous DPI step (loops round)"}
+FN_PROFILE = {4: "Next profile (loops round)",
+              5: "Previous profile (loops round)",
+              1: "Next profile", 2: "Previous profile"}
+FN_MEDIA = {0xe9: "Volume up", 0xea: "Volume down", 0xe2: "Mute",
+            0xcd: "Play / pause", 0xb5: "Next track",
+            0xb6: "Previous track", 0xb7: "Stop"}
+FN_MODS = [(1, "Ctrl"), (2, "Shift"), (4, "Alt"), (8, "Meta"),
+           (0x10, "Right Ctrl"), (0x20, "Right Shift"), (0x40, "AltGr"),
+           (0x80, "Right Meta")]
+
+
+def _hid_keys():
+    """keyd key name -> USB keyboard code."""
+    k = {chr(97 + i): 4 + i for i in range(26)}
+    k.update({str(i): 0x1d + i for i in range(1, 10)})
+    k["0"] = 0x27
+    names = ("enter esc backspace tab space - = [ ] \\ _ ; ' ` , . / "
+             "capslock").split()
+    k.update({n: 0x28 + i for i, n in enumerate(names) if n != "_"})
+    k.update({f"f{i}": 0x39 + i for i in range(1, 13)})
+    k.update({f"f{i}": 0x5b + i for i in range(13, 25)})
+    names = ("sysrq scrolllock pause insert home pageup delete end pagedown "
+             "right left down up numlock kpslash kpasterisk kpminus kpplus "
+             "kpenter kp1 kp2 kp3 kp4 kp5 kp6 kp7 kp8 kp9 kp0 kpdot").split()
+    k.update({n: 0x46 + i for i, n in enumerate(names)})
+    return k
+
+
+HID_KEYS = _hid_keys()
+HID_NAMES = {v: k for k, v in HID_KEYS.items()}
+
+
+def fn_bytes(cls, *data):
+    """A button assignment as the 7 bytes the mouse stores."""
+    return bytes([cls, len(data), *data]).ljust(7, b"\0")
+
+
+def fn_clean(raw):
+    n = min(raw[1], 5)
+    return bytes(raw[:2 + n]).ljust(7, b"\0")
+
+
+def fn_key(raw):
+    """keyd's name for the key a button sends, or None if it isn't a plain
+    key."""
+    if raw[0] == 2 and raw[2] == 0:
+        return HID_NAMES.get(raw[3])
+    return None
+
+
+def fn_sends_key(raw):
+    return raw[0] in (2, 0x0d)
+
+
+def fn_text(raw):
+    """Plain-English description of a button assignment."""
+    cls, d = raw[0], raw[2:]
+    if cls == 0:
+        return "Does nothing"
+    if cls == 1:
+        return FN_MOUSE.get(d[0], "Mouse click")
+    if cls == 0x0b:
+        return "Double click: " + FN_MOUSE.get(d[0], "mouse").lower()
+    if cls == 0x0e:
+        return (FN_MOUSE.get(d[0], "Mouse click")
+                + f", repeating every {d[1] << 8 | d[2]} ms")
+    if cls in (2, 0x0d):
+        parts = [n for bit, n in FN_MODS if d[0] & bit]
+        if d[1]:
+            name = HID_NAMES.get(d[1], f"key {d[1]:#04x}")
+            parts.append(name.upper() if len(name) < 4 else name)
+        text = "Sends " + ("+".join(parts) or "nothing")
+        if cls == 0x0d:
+            text += f", repeating every {d[2] << 8 | d[3]} ms"
+        return text
+    if cls in (3, 4, 5, 0x0f):
+        return "Plays a macro saved on the mouse"
+    if cls == 6:
+        if d[0] == 3:
+            return f"Goes to DPI step {d[1]}"
+        if d[0] == 5:
+            return f"{d[1] << 8 | d[2]} DPI while held"
+        return FN_DPI.get(d[0], "Changes the DPI")
+    if cls == 7:
+        if d[0] == 3:
+            return f"Goes to profile {d[1]}"
+        return FN_PROFILE.get(d[0], "Changes the profile")
+    if cls == 9:
+        return {1: "Power off", 2: "Sleep", 4: "Wake up"}.get(
+            d[0], "System power")
+    if cls == 0x0a:
+        return FN_MEDIA.get(d[0] << 8 | d[1], "Media key")
+    if cls == 0x0c:
+        return "Razer's own Hypershift"
+    if cls == 0x12:
+        return "Wheel: clicky / free-spin"
+    return "Something this app doesn't know"
+
+
+class MouseHid:
+    """Reads and changes the mouse's own settings through /dev/hidraw*."""
+    name = "Razer Basilisk V3"
+    usb_id = "1532:0099"        # the only model this has been tested on
+    max_dpi = 26000
+    MAX_STAGES = 5
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CLOEXEC)
+
+    @classmethod
+    def find(cls):
+        """The /dev path of the mouse's settings interface, or None."""
+        want = ":" + cls.usb_id.upper() + "."
+        try:
+            for h in sorted(Path("/sys/class/hidraw").iterdir()):
+                dev = Path(os.path.realpath(h / "device"))
+                if want in dev.name.upper() \
+                        and dev.parent.name.endswith(":1.3"):
+                    return "/dev/" + h.name
+        except OSError:
+            pass
+        return None
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    # ---- talking to the mouse --------------------------------------------
+
+    def _send(self, report):
+        if self.fd is None:
+            raise OSError("the mouse isn't connected")
+        fcntl.ioctl(self.fd, 0xC0004806 | 91 << 16, b"\0" + report)
+
+    def _receive(self):
+        buf = bytearray(91)
+        fcntl.ioctl(self.fd, 0xC0004807 | 91 << 16, buf)
+        return bytes(buf[1:])
+
+    def _command(self, cls, cmd, size, args=b"", echo=0):
+        """Send one command and return its answer. OpenRazer uses the same
+        channel, so answers that belong to someone else are thrown away and
+        the command is sent again."""
+        r = bytearray(90)
+        r[1], r[5], r[6], r[7] = 0x1f, size, cls, cmd
+        r[8:8 + len(args)] = args
+        crc = 0
+        for b in r[2:88]:
+            crc ^= b
+        r[88] = crc
+        for _attempt in range(8):
+            self._send(bytes(r))
+            for _wait in range(15):
+                time.sleep(0.002)
+                a = self._receive()
+                if a[0] != 1:       # 1 = still busy
+                    break
+            if a[6] == cls and a[7] == cmd \
+                    and a[8:8 + echo] == bytes(args[:echo]):
+                if a[0] == 2:
+                    return a[8:8 + max(size, 1)]
+                if a[0] in (3, 5):
+                    raise OSError("the mouse refused the command")
+        raise OSError("the mouse didn't answer")
+
+    # ---- reading ----------------------------------------------------------
+
+    def firmware(self):
+        a = self._command(0, 0x81, 2)
+        return f"{a[0]}.{a[1]}"
+
+    def poll_rate(self):
+        ms = self._command(0, 0x85, 1)[0]
+        return {1: 1000, 2: 500, 8: 125}.get(ms)
+
+    def active_profile(self):
+        return self._command(5, 0x84, 1)[0]
+
+    def profiles(self):
+        n = self._command(5, 0x80, 1)[0]
+        a = self._command(5, 0x81, 0x10)
+        return sorted(p for p in a[1:1 + n] if 1 <= p <= 5) or [1]
+
+    def button(self, profile, button):
+        a = self._command(2, 0x8c, 10, bytes([profile, button, 0]), echo=2)
+        return fn_clean(a[3:10])
+
+    def buttons(self, profile):
+        return {b: self.button(profile, b) for b in MOUSE_BUTTONS}
+
+    def stages(self, profile):
+        a = self._command(4, 0x86, 0x26, bytes([profile]), echo=1)
+        return [a[4 + i * 7] << 8 | a[5 + i * 7]
+                for i in range(min(a[2], self.MAX_STAGES))]
+
+    @property
+    def dpi(self):
+        a = self._command(4, 0x85, 7, b"\0", echo=1)
+        return a[1] << 8 | a[2], a[3] << 8 | a[4]
+
+    # ---- changing ---------------------------------------------------------
+
+    def set_button(self, profile, button, raw):
+        """Save an assignment on the mouse, then read it back to be sure."""
+        if button == 0x01:
+            raise ValueError("the left button is locked")
+        raw = fn_clean(raw)
+        self._command(2, 0x0c, 10, bytes([profile, button, 0]) + raw)
+        time.sleep(0.05)
+        if self.button(profile, button) != raw:
+            raise OSError("the mouse didn't keep the change")
+
+    def _write_stages(self, profile, stages, active):
+        a = bytes([profile, active, len(stages)])
+        for i in range(self.MAX_STAGES):
+            n = stages[i] if i < len(stages) else 0
+            a += struct.pack(">BHHH", i + 1 if n else 0, n, n, 0)
+        self._command(4, 0x06, 0x26, a)
+
+    def set_stages(self, profile, stages):
+        """Save the DPI steps in a profile without changing the speed the
+        mouse is using now."""
+        stages = list(stages)[:self.MAX_STAGES]
+        now = self.dpi[0]
+        near = min(range(len(stages)), key=lambda i: abs(stages[i] - now))
+        self._write_stages(profile, stages, near + 1)
+        time.sleep(0.05)
+        if self.stages(profile) != stages:
+            raise OSError("the mouse didn't keep the steps")
+        if self.dpi[0] != now:
+            self.dpi = (now, now)
+
+    @dpi.setter
+    def dpi(self, value):
+        """Change the speed right now, on whichever profile is in use.
+        Slot 0 is the live setting, so nothing is saved to a profile."""
+        n = int(value[0])
+        stages = self.stages(0)
+        if n in stages:     # so the mouse's own DPI buttons carry on here
+            self._write_stages(0, stages, stages.index(n) + 1)
+        self._command(4, 0x05, 7, struct.pack(">BHHH", 0, n, n, 0))
+        time.sleep(0.02)
+        got = self.dpi[0]
+        if got != n:
+            raise OSError(f"asked for {n} DPI but the mouse still says {got}")
+
+
 DPI_QSS = """
 #dpi { background: #0e0e0e; }
 #dpi QLabel { color: #9a9a9a; }
@@ -1797,6 +2076,18 @@ DPI_QSS = """
 #dpi QSlider::sub-page:horizontal { background: #2f7d22; border-radius: 3px; }
 #dpi QSlider::handle:horizontal { background: #44d62c; width: 16px;
     margin: -6px 0; border-radius: 8px; }
+#dpi QPushButton[tab="true"] { background: transparent; border: none;
+    border-bottom: 2px solid transparent; border-radius: 0; color: #888;
+    font-weight: bold; padding: 6px 14px; letter-spacing: 1px; }
+#dpi QPushButton[tab="true"]:checked { color: #ffffff;
+    border-bottom: 2px solid #44d62c; }
+#dpi QFrame[role="info"] { background: #151515; border: 1px solid #2a2a2a;
+    border-radius: 8px; }
+#dpi QFrame[role="info"] QLabel { color: #888888; }
+#dpi QFrame[role="info"] QLabel[role="value"] { color: #f2f2f2;
+    font-weight: bold; }
+#dpi QLabel[role="banner"] { background: #33230d; color: #f0b35a;
+    border: 1px solid #7a5316; border-radius: 6px; padding: 8px; }
 """
 
 MS_W, MS_H = 600, 440
@@ -1812,7 +2103,7 @@ class MouseCanvas(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMouseTracking(True)
-        self.setMinimumSize(420, 320)
+        self.setMinimumSize(420, 290)
         self.hover = None
         self.info = {}
         self._xf = (0.0, 0.0, 1.0)
@@ -1877,33 +2168,9 @@ class MouseCanvas(QWidget):
         p.translate(ox, oy)
         p.scale(s, s)
 
-        body = self.body_path()
+        self.paint_mouse(p)
         glow = QColor(C_GREEN)
         glow.setAlpha(60)
-        p.setPen(QPen(glow, 5))
-        p.setBrush(QBrush(C_BODY))
-        p.drawPath(body)
-        p.setPen(QPen(C_KEY_EDGE, 1.5))
-        p.drawPath(body)
-        # left / right button split and palm line
-        p.drawLine(QPointF(130, 20), QPointF(130, 176))
-        split = QPainterPath()
-        split.moveTo(34, 172)
-        split.quadTo(130, 196, 226, 172)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(split)
-        # scroll wheel
-        p.setBrush(QBrush(QColor("#1c1c1c")))
-        p.drawRoundedRect(QRectF(118, 50, 24, 60), 10, 10)
-        p.setPen(QPen(QColor("#333333"), 1.2))
-        for i in range(5):
-            y = 60 + i * 10
-            p.drawLine(QPointF(122, y), QPointF(138, y))
-        # side buttons (for reference)
-        p.setPen(QPen(C_KEY_EDGE, 1.2))
-        p.setBrush(QBrush(C_KEY))
-        for y in (200, 240):
-            p.drawRoundedRect(QRectF(24, y, 14, 34), 5, 5)
         f = QFont(p.font())
         f.setPointSizeF(8.0)
         f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2)
@@ -1955,6 +2222,37 @@ class MouseCanvas(QWidget):
                    "change it.")
 
     @staticmethod
+    def paint_mouse(p):
+        """The mouse itself, without labels."""
+        body = MouseCanvas.body_path()
+        glow = QColor(C_GREEN)
+        glow.setAlpha(60)
+        p.setPen(QPen(glow, 5))
+        p.setBrush(QBrush(C_BODY))
+        p.drawPath(body)
+        p.setPen(QPen(C_KEY_EDGE, 1.5))
+        p.drawPath(body)
+        # left / right button split and palm line
+        p.drawLine(QPointF(130, 20), QPointF(130, 176))
+        split = QPainterPath()
+        split.moveTo(34, 172)
+        split.quadTo(130, 196, 226, 172)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(split)
+        # scroll wheel
+        p.setBrush(QBrush(QColor("#1c1c1c")))
+        p.drawRoundedRect(QRectF(118, 50, 24, 60), 10, 10)
+        p.setPen(QPen(QColor("#333333"), 1.2))
+        for i in range(5):
+            y = 60 + i * 10
+            p.drawLine(QPointF(122, y), QPointF(138, y))
+        # side buttons (for reference)
+        p.setPen(QPen(C_KEY_EDGE, 1.2))
+        p.setBrush(QBrush(C_KEY))
+        for y in (200, 240):
+            p.drawRoundedRect(QRectF(24, y, 14, 34), 5, 5)
+
+    @staticmethod
     def _badge(p, c, n, hot):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(C_GREEN if hot else QColor("#2f7d22")))
@@ -1966,6 +2264,525 @@ class MouseCanvas(QWidget):
         p.setPen(QColor("#0e0e0e"))
         p.drawText(QRectF(c.x() - 9, c.y() - 9, 18, 18),
                    Qt.AlignmentFlag.AlignCenter.value, str(n))
+
+
+MB_W, MB_H = 900, 500
+
+
+class ButtonsCanvas(QWidget):
+    """Picture of the mouse with a card for every button. Green = the button
+    sends a key to Linux, grey = the mouse handles it by itself."""
+    clicked = pyqtSignal(int)
+    context = pyqtSignal(int, object)
+
+    LEFT = [(0x01, 80, 70), (0x34, 116, 84), (0x0f, 32, 170),
+            (0x05, 31, 217), (0x04, 31, 257), (0x0e, 130, 290)]
+    RIGHT = [(0x02, 185, 60), (0x09, 134, 58), (0x35, 144, 72),
+             (0x03, 134, 82), (0x0a, 134, 104), (0x6a, 145, 129),
+             (0x60, 145, 155)]
+    MX, MY = 320, 30            # where the mouse sits in the picture
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setMinimumSize(600, 320)
+        self.hover = None
+        self.binds = {}
+        self.notes = {}
+        self._xf = (0.0, 0.0, 1.0)
+        self.cards = {}
+        for x, col in ((4, self.LEFT), (636, self.RIGHT)):
+            step = MB_H / len(col)
+            for i, (b, ax, ay) in enumerate(col):
+                self.cards[b] = (QRectF(x, i * step + (step - 60) / 2,
+                                        260, 60),
+                                 QPointF(self.MX + ax, self.MY + ay))
+
+    def set_binds(self, binds, notes):
+        self.binds, self.notes = binds, notes
+        self.update()
+
+    def button_at(self, pos):
+        ox, oy, s = self._xf
+        pt = QPointF((pos.x() - ox) / s, (pos.y() - oy) / s)
+        for b, (r, a) in self.cards.items():
+            if r.contains(pt) or math.hypot(pt.x() - a.x(),
+                                            pt.y() - a.y()) < 9:
+                return b
+        return None
+
+    def mouseMoveEvent(self, ev):
+        b = self.button_at(ev.position())
+        if b != self.hover:
+            self.hover = b
+            self.setCursor(Qt.CursorShape.PointingHandCursor
+                           if b is not None else Qt.CursorShape.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, _ev):
+        self.hover = None
+        self.update()
+
+    def mousePressEvent(self, ev):
+        b = self.button_at(ev.position())
+        if b is None or not self.binds:
+            return
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(b)
+        elif ev.button() == Qt.MouseButton.RightButton:
+            self.context.emit(b, ev.globalPosition().toPoint())
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), C_BG)
+        s = min(self.width() / MB_W, self.height() / MB_H)
+        self._xf = ((self.width() - MB_W * s) / 2,
+                    (self.height() - MB_H * s) / 2, s)
+        p.translate(self._xf[0], self._xf[1])
+        p.scale(s, s)
+        p.save()
+        p.translate(self.MX, self.MY)
+        MouseCanvas.paint_mouse(p)
+        p.setPen(QPen(C_KEY_EDGE, 1.2, Qt.PenStyle.DashLine))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(114, 278, 32, 24), 8, 8)
+        for r in (QRectF(115, 118, 30, 22), QRectF(115, 144, 30, 22),
+                  QRectF(22, 150, 20, 40)):
+            p.setPen(QPen(C_KEY_EDGE, 1.2))
+            p.setBrush(QBrush(C_KEY))
+            p.drawRoundedRect(r, 5, 5)
+        p.restore()
+
+        for b, (r, a) in self.cards.items():
+            raw = self.binds.get(b)
+            key = raw is not None and fn_sends_key(raw)
+            hot = b == self.hover
+            line = C_GREEN if hot else (QColor("#2f7d22") if key
+                                        else QColor("#444444"))
+            edge = QPointF(r.right() if r.left() < 300 else r.left(),
+                           r.center().y())
+            p.setPen(QPen(line, 2 if hot else 1.2))
+            p.drawLine(edge, a)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(line))
+            p.drawEllipse(a, 5, 5)
+        for b, (r, _a) in self.cards.items():
+            raw = self.binds.get(b)
+            key = raw is not None and fn_sends_key(raw)
+            hot = b == self.hover
+            p.setPen(QPen(C_GREEN if key or hot else C_KEY_EDGE,
+                          2 if hot else 1.2))
+            p.setBrush(QBrush(C_BOUND if key else C_KEY))
+            p.drawRoundedRect(r, 8, 8)
+            self._line(p, r.adjusted(10, 5, -8, -38), MOUSE_BUTTONS[b],
+                       C_DIM, 8.5, False)
+            self._line(p, r.adjusted(10, 20, -8, -19),
+                       fn_text(raw) if raw else "\u2014", C_TEXT, 10.5, True)
+            self._line(p, r.adjusted(10, 40, -8, -4), self.notes.get(b, ""),
+                       C_GREEN if key else C_DIM, 8.5, False)
+
+    @staticmethod
+    def _line(p, rect, text, color, pt, bold):
+        f = QFont(p.font())
+        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0)
+        f.setPointSizeF(pt)
+        f.setBold(bold)
+        p.setFont(f)
+        p.setPen(color)
+        text = QFontMetricsF(f).elidedText(
+            text, Qt.TextElideMode.ElideRight, rect.width())
+        p.drawText(rect, Qt.AlignmentFlag.AlignLeft.value
+                   | Qt.AlignmentFlag.AlignVCenter.value, text)
+
+
+class MouseButtonDialog(QDialog):
+    """Choose what one mouse button does. The answer is saved on the mouse."""
+    CHOICES = [
+        ("keep", "Keep it as it is"),
+        ("shift", "Hypershift for keyd (sends F24)"),
+        ("key", "Press a key or shortcut"),
+        ("mouse", "Mouse click or scroll"),
+        ("dpi", "Change the DPI"),
+        ("sniper", "Slow down (or speed up) while I hold it"),
+        ("media", "Media key (volume, play, ...)"),
+        ("profile", "Change the mouse's profile"),
+        ("wheel", "Switch the wheel between clicky and free-spin"),
+        ("rzshift", "Razer's own Hypershift (keyd can't see it)"),
+        ("off", "Nothing (turn the button off)"),
+    ]
+
+    def __init__(self, parent, name, profile, raw, keyd_says):
+        super().__init__(parent)
+        self.raw = raw
+        self.name = name
+        self.keyd_says = keyd_says
+        self.setWindowTitle(f"{name} - profile {profile}")
+        self.setMinimumWidth(560)
+        v = QVBoxLayout(self)
+        g = QGroupBox(f"What should \"{name}\" do on profile {profile}?")
+        gv = QVBoxLayout(g)
+        self.type = QComboBox()
+        for _id, label in self.CHOICES:
+            self.type.addItem(label)
+        self.type.setItemText(0, f"Keep it as it is ({fn_text(raw)})")
+        self.type.setMaxVisibleItems(len(self.CHOICES))
+        gv.addWidget(self.type)
+        self.stack = QStackedWidget()
+        gv.addWidget(self.stack)
+        v.addWidget(g)
+
+        self._page("Nothing will change.")
+        self._page("While you hold the button, keyd switches to your "
+                   "Hypershift layer. Your keyd config needs the line  "
+                   "f24 = layer(hypershift)  for this.")
+        pv = self._page("The mouse will act like a keyboard and press this. "
+                        "F13-F24 are handy because nothing else uses them: "
+                        "keyd or a KDE shortcut can then do anything you "
+                        "like with them.")
+        r = QHBoxLayout()
+        self.mods = []
+        for bit, label in FN_MODS[:4]:
+            cb = QCheckBox(label)
+            cb.toggled.connect(self.refresh)
+            self.mods.append((bit, cb))
+            r.addWidget(cb)
+        self.key = QComboBox()
+        self.key.setEditable(True)
+        self.key.addItems(sorted(HID_KEYS, key=HID_KEYS.get))
+        self.key.setCurrentText("")
+        self.key.lineEdit().setPlaceholderText("key, e.g. f13")
+        self.key.setCompleter(make_completer(sorted(HID_KEYS), self))
+        self.key.currentTextChanged.connect(self.refresh)
+        r.addWidget(self.key, 1)
+        pv.insertLayout(0, r)
+        self.mouse = self._combo_page(FN_MOUSE, "")
+        self.dpi = self._combo_page(
+            FN_DPI, "The mouse does this by itself, so it works without "
+                    "Linux. It moves through the steps on the Speed page.")
+        pv = self._page("Often called a sniper button. The speed goes back "
+                        "to normal when you let go.")
+        self.sniper = QSpinBox()
+        self.sniper.setRange(100, MouseHid.max_dpi)
+        self.sniper.setSingleStep(50)
+        self.sniper.setValue(400)
+        self.sniper.setSuffix(" DPI")
+        self.sniper.valueChanged.connect(self.refresh)
+        pv.insertWidget(0, self.sniper)
+        self.media = self._combo_page(FN_MEDIA, "")
+        self.profile = self._combo_page(
+            FN_PROFILE, "Remember: Polychromatic only works on profile 1.")
+        self._page("")
+        self._page("The mouse only changes its own buttons with this. It "
+                   "won't switch your keypad or keyboard layers in Linux.")
+        self._page("The button will do nothing at all.")
+
+        self.plain = QLabel()
+        self.plain.setWordWrap(True)
+        self.plain.setMinimumHeight(40)
+        v.addWidget(self.plain)
+        self.warn = QLabel()
+        self.warn.setWordWrap(True)
+        self.warn.setStyleSheet("color: #e67e22;")
+        v.addWidget(self.warn)
+        lab = QLabel("This is saved on the mouse itself, so it also applies "
+                     "in Windows. Synapse may change it back when it syncs.")
+        lab.setWordWrap(True)
+        lab.setStyleSheet("color: gray;")
+        v.addWidget(lab)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel)
+        self.ok_btn = bb.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok_btn.setText("Save to the mouse")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        self.type.currentIndexChanged.connect(self.stack.setCurrentIndex)
+        self.type.currentIndexChanged.connect(self.refresh)
+        self._load(raw)
+        self.refresh()
+
+    def _page(self, text):
+        w = QWidget()
+        pv = QVBoxLayout(w)
+        pv.setContentsMargins(0, 8, 0, 0)
+        lab = QLabel(text)
+        lab.setWordWrap(True)
+        lab.setStyleSheet("color: gray;")
+        pv.addWidget(lab)
+        pv.addStretch(1)
+        self.stack.addWidget(w)
+        return pv
+
+    def _combo_page(self, table, text):
+        c = QComboBox()
+        for value, label in table.items():
+            c.addItem(label, value)
+        c.currentIndexChanged.connect(self.refresh)
+        self._page(text).insertWidget(0, c)
+        return c
+
+    def _load(self, raw):
+        """Pre-fill the pages with what the button does now."""
+        if raw[0] == 2:
+            for bit, cb in self.mods:
+                cb.setChecked(bool(raw[2] & bit))
+            self.key.setCurrentText(HID_NAMES.get(raw[3], ""))
+        for cls, combo, value in ((1, self.mouse, raw[2]),
+                                  (6, self.dpi, raw[2]),
+                                  (7, self.profile, raw[2]),
+                                  (0x0a, self.media, raw[2] << 8 | raw[3])):
+            if raw[0] == cls and combo.findData(value) >= 0:
+                combo.setCurrentIndex(combo.findData(value))
+        if raw[0] == 6 and raw[2] == 5:
+            self.sniper.setValue(raw[3] << 8 | raw[4])
+
+    def value(self):
+        """The new assignment, or None if the form isn't finished."""
+        t = self.CHOICES[self.type.currentIndex()][0]
+        if t == "keep":
+            return self.raw
+        if t == "shift":
+            return fn_bytes(2, 0, HID_KEYS["f24"])
+        if t == "key":
+            code = HID_KEYS.get(self.key.currentText().strip().lower())
+            mods = sum(bit for bit, cb in self.mods if cb.isChecked())
+            return fn_bytes(2, mods, code) if code else None
+        if t == "mouse":
+            return fn_bytes(1, self.mouse.currentData())
+        if t == "dpi":
+            return fn_bytes(6, self.dpi.currentData())
+        if t == "sniper":
+            n = self.sniper.value()
+            return fn_bytes(6, 5, n >> 8, n & 255, n >> 8, n & 255)
+        if t == "media":
+            n = self.media.currentData()
+            return fn_bytes(0x0a, n >> 8, n & 255)
+        if t == "profile":
+            return fn_bytes(7, self.profile.currentData())
+        if t == "wheel":
+            return fn_bytes(0x12, 1)
+        if t == "rzshift":
+            return fn_bytes(0x0c, 1)
+        return fn_bytes(0)
+
+    def refresh(self, *_):
+        if not hasattr(self, "ok_btn"):
+            return
+        raw = self.value()
+        self.ok_btn.setEnabled(raw is not None and raw != self.raw)
+        self.warn.setText("")
+        if raw is None:
+            self.plain.setText("Choose which key to press, e.g.  f13")
+            return
+        says = self.keyd_says(raw)
+        self.plain.setText(
+            f"<b>Result:</b> {html.escape(self.name)} \u2192 "
+            f"{html.escape(fn_text(raw))}."
+            + (f"<br>{html.escape(says)}." if says else ""))
+        if self.name == "Right button" and raw != self.raw:
+            self.warn.setText("Careful: you will lose the normal right click "
+                              "unless another button does it.")
+
+
+def mouse_backup_path():
+    return _xdg("XDG_CONFIG_HOME", "~/.config") / "keyd-gui" \
+        / "mouse-buttons-backup.json"
+
+
+def load_mouse_backup():
+    """{profile: {button: assignment}} as it was before our first change."""
+    try:
+        data = json.loads(mouse_backup_path().read_text())
+        return {int(p): {int(b): bytes.fromhex(r) for b, r in d.items()}
+                for p, d in data.items()}
+    except Exception:
+        return {}
+
+
+def save_mouse_backup(profile, binds):
+    """Remember a profile's buttons, once, before we first change them."""
+    data = load_mouse_backup()
+    if profile in data:
+        return
+    data[profile] = binds
+    p = mouse_backup_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(
+        {str(k): {str(b): r.hex() for b, r in d.items()}
+         for k, d in data.items()}, indent=2) + "\n")
+
+
+class ButtonsPanel(QWidget):
+    """The Buttons half of the Mouse page: one tab per profile, a picture,
+    and click-to-change, like the Keypad view."""
+    changed = pyqtSignal()
+
+    def __init__(self, get_bind, edit_key, listening, say, parent=None):
+        super().__init__(parent)
+        self.get_bind, self.edit_key = get_bind, edit_key
+        self.listening, self.say = listening, say
+        self.hid = None
+        self.profile = None
+        self.active = None
+        self.binds = {}
+        self.undo = None
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        self.tab_row = QHBoxLayout()
+        self.tab_group = QButtonGroup(self)
+        self.tab_buttons = {}
+        v.addLayout(self.tab_row)
+        self.canvas = ButtonsCanvas()
+        self.canvas.clicked.connect(self.edit)
+        self.canvas.context.connect(self.menu)
+        v.addWidget(self.canvas, 1)
+        r = QHBoxLayout()
+        h = QLabel(
+            "<span style='color:#44d62c'>\u25A0</span> Green sends a key to "
+            "Linux, so keyd or a KDE shortcut decides what happens. &nbsp; "
+            "\u25A0 Grey is handled inside the mouse, so Linux never sees it. "
+            "&nbsp; Click a button to change it, right-click for more.")
+        h.setWordWrap(True)
+        h.setProperty("role", "hint")
+        r.addWidget(h, 1)
+        self.undo_btn = QPushButton("Undo last change")
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self.undo_last)
+        r.addWidget(self.undo_btn)
+        v.addLayout(r)
+
+    def set_mouse(self, hid, profiles, active):
+        """Show the mouse's profiles; follows the active one when it
+        changes."""
+        if hid is not self.hid:
+            self.undo = None
+            self.undo_btn.setEnabled(False)
+        if hid is not self.hid or active != self.active \
+                or self.profile not in profiles:
+            self.profile = active if active in profiles else \
+                (profiles[0] if profiles else None)
+        self.hid, self.active = hid, active
+        if list(self.tab_buttons) != list(profiles):
+            for b in self.tab_buttons.values():
+                self.tab_group.removeButton(b)
+                b.hide()
+                b.deleteLater()
+            while self.tab_row.count():
+                self.tab_row.takeAt(0)
+            self.tab_buttons = {}
+            for n in profiles:
+                b = QPushButton()
+                b.setCheckable(True)
+                b.setProperty("tab", True)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.clicked.connect(lambda _c=False, n=n: self.show_profile(n))
+                self.tab_group.addButton(b)
+                self.tab_row.addWidget(b)
+                self.tab_buttons[n] = b
+            self.tab_row.addStretch(1)
+        for n, b in self.tab_buttons.items():
+            b.setText(f"PROFILE {n}"
+                      + ("  \u2022 IN USE" if n == active else ""))
+            b.setChecked(n == self.profile)
+        self.reload()
+
+    def show_profile(self, n):
+        self.profile = n
+        if n in self.tab_buttons:
+            self.tab_buttons[n].setChecked(True)
+        self.reload()
+
+    def reload(self):
+        self.binds = {}
+        if self.hid and self.profile:
+            try:
+                self.binds = self.hid.buttons(self.profile)
+            except OSError as exc:
+                self.say(f"Couldn't read the mouse's buttons: {exc}",
+                         error=True)
+        self.update_notes()
+
+    def update_notes(self):
+        self.canvas.set_binds(self.binds, {
+            b: self.keyd_says(raw) for b, raw in self.binds.items()})
+
+    def keyd_says(self, raw):
+        """What happens in Linux to a key the button sends ('' if none)."""
+        if not fn_sends_key(raw):
+            return ""
+        key = fn_key(raw)
+        act = self.get_bind(key) if key else None
+        if not self.listening():
+            return "keyd isn't listening to this mouse"
+        m = re.match(r"^layer\(\s*([^),]+?)\s*\)$", act or "")
+        if m:
+            return f"keyd: {m.group(1)} layer while held"
+        if act:
+            return "keyd: " + describe_action(act)
+        return "No keyd rule: apps and KDE shortcuts get it"
+
+    # ---- changing ---------------------------------------------------------
+
+    def edit(self, button):
+        raw = self.binds.get(button)
+        if raw is None:
+            return
+        if button == 0x01:
+            self.say("The left button is locked, so you can't lose your "
+                     "normal click by accident.")
+            return
+        dlg = MouseButtonDialog(self.window(), MOUSE_BUTTONS[button],
+                                self.profile, raw, self.keyd_says)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.value():
+            self.write(self.profile, button, dlg.value())
+
+    def write(self, profile, button, raw, undoing=False):
+        try:
+            before = self.hid.buttons(profile)
+            save_mouse_backup(profile, before)
+            self.hid.set_button(profile, button, raw)
+        except (OSError, AttributeError) as exc:
+            self.say(f"Couldn't change the button: {exc}", error=True)
+            self.reload()
+            return
+        self.undo = None if undoing else (profile, button, before[button])
+        self.undo_btn.setEnabled(self.undo is not None)
+        self.reload()
+        msg = (f"{MOUSE_BUTTONS[button]} on profile {profile} is now: "
+               f"{fn_text(raw)}. Saved on the mouse.")
+        if profile != self.active:
+            msg += (f" You'll notice it when the mouse is on profile "
+                    f"{profile}.")
+        if fn_key(raw) and self.listening() \
+                and not self.get_bind(fn_key(raw)):
+            msg += (f" keyd has no rule for {fn_key(raw).upper()} yet - "
+                    "right-click the button to add one.")
+        self.say(msg)
+        self.changed.emit()
+
+    def undo_last(self):
+        if self.undo:
+            self.write(*self.undo, undoing=True)
+
+    def menu(self, button, gpos):
+        raw = self.binds.get(button)
+        if raw is None:
+            return
+        m = QMenu(self)
+        if button != 0x01:
+            m.addAction("Change what this button does...",
+                        lambda: self.edit(button))
+        key = fn_key(raw)
+        if key and self.edit_key:
+            m.addAction(f"Change what keyd does with {key.upper()}...",
+                        lambda: self.edit_key(key))
+        old = load_mouse_backup().get(self.profile, {}).get(button)
+        if old and old != raw and button != 0x01:
+            m.addAction(f"Put back the original ({fn_text(old)})",
+                        lambda: self.write(self.profile, button, old))
+        if not m.isEmpty():
+            m.exec(gpos)
 
 
 class StageCard(QFrame):
@@ -2019,12 +2836,18 @@ class StageCard(QFrame):
 class DpiTab(QWidget):
     MAX_STEPS = 8
 
-    def __init__(self, get_bind=None, edit_key=None, parent=None):
+    def __init__(self, get_bind=None, edit_key=None, get_ids=None,
+                 parent=None):
         super().__init__(parent)
         self.devs = []
+        self.hid = None             # the mouse's own memory, if supported
+        self.active = None          # onboard profile in use
+        self.get_ids = get_ids or (lambda: None)
         self.get_bind = get_bind or (lambda _k: None)
         self.edit_key = edit_key
         self.stage_list = load_stages()
+        self.profiles, self.firmware, self.rate = [], "", None
+        self.had_hid = False
         self.setObjectName("dpi")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(DPI_QSS)
@@ -2037,7 +2860,8 @@ class DpiTab(QWidget):
         head.addSpacing(18)
         self.dev_combo = QComboBox()
         self.dev_combo.setMinimumWidth(240)
-        self.dev_combo.currentIndexChanged.connect(self.show_current)
+        self.dev_combo.currentIndexChanged.connect(
+            lambda _i: self.show_current())
         head.addWidget(self.dev_combo)
         b = QPushButton("Refresh")
         b.setToolTip("Look for your mouse again")
@@ -2051,14 +2875,22 @@ class DpiTab(QWidget):
 
         self.help = QLabel(
             "<b>DPI</b> is how fast the pointer moves when you move the "
-            "mouse: higher = faster.<br>"
-            "<b>Steps</b> are the speeds your mouse's DPI buttons jump "
-            "between, from left to right. Your DPI buttons send F22 (up) "
-            "and F23 (down), and a KDE shortcut runs <i>razer-dpi</i>, "
-            "which uses the steps you set here.<br>"
-            "Everything on this page is saved straight away. Polychromatic "
-            "keeps its own separate list; if you use it too, enter the same "
-            "numbers there.")
+            "mouse: higher = faster. <b>Steps</b> are the speeds the DPI "
+            "buttons jump between.<br>"
+            "<b>Profiles</b> are complete setups saved inside the mouse, "
+            "each with its own buttons and steps. The button underneath the "
+            "mouse switches between them. Polychromatic and OpenRazer only "
+            "change profile 1.<br>"
+            "<b>Buttons</b> work in one of two ways. Some are handled "
+            "<b>inside the mouse</b> (like \"Next DPI step\"): they always "
+            "work, but Linux and <i>keyd monitor</i> never see them. Others "
+            "<b>send a key</b> (like F24): then keyd or a KDE shortcut "
+            "decides what happens.<br>"
+            "<b>F24 and keyd monitor:</b> while keyd is running it catches "
+            "F24 to switch layers, so the monitor shows nothing. That's "
+            "normal.<br>"
+            "<b>razer-dpi</b> is only needed if a DPI button sends a key "
+            "(F22 / F23) and a KDE shortcut runs it.")
         self.help.setWordWrap(True)
         self.help.setProperty("role", "hint")
         self.help.setStyleSheet("background:#151515; border:1px solid #2a2a2a;"
@@ -2067,6 +2899,61 @@ class DpiTab(QWidget):
         self.help.hide()
         self.help_btn.toggled.connect(self.help.setVisible)
         v.addWidget(self.help)
+
+        self.banner = QLabel()
+        self.banner.setWordWrap(True)
+        self.banner.setProperty("role", "banner")
+        self.banner.hide()
+        v.addWidget(self.banner)
+        self.info = QFrame()
+        self.info.setProperty("role", "info")
+        r = QHBoxLayout(self.info)
+        self.facts = {}
+        for key, label in (("profile", "PROFILE IN USE"),
+                           ("speed", "SPEED"), ("rate", "POLLING RATE"),
+                           ("poly", "POLYCHROMATIC"),
+                           ("shift", "KEYD HYPERSHIFT"),
+                           ("fw", "FIRMWARE")):
+            c = QVBoxLayout()
+            c.setSpacing(1)
+            lab = QLabel(label)
+            lab.setStyleSheet("font-size: 7pt; letter-spacing: 1px;")
+            c.addWidget(lab)
+            val = QLabel("\u2014")
+            val.setProperty("role", "value")
+            c.addWidget(val)
+            r.addLayout(c)
+            r.addStretch(1)
+            self.facts[key] = val
+        self.info.hide()
+        v.addWidget(self.info)
+
+        r = QHBoxLayout()
+        self.page_tabs = []
+        group = QButtonGroup(self)
+        for i, label in enumerate(("SPEED (DPI)", "BUTTONS")):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setChecked(i == 0)
+            b.setProperty("tab", True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, i=i: self.show_page(i))
+            group.addButton(b)
+            r.addWidget(b)
+            self.page_tabs.append(b)
+        r.addStretch(1)
+        v.addLayout(r)
+        self.pages = QStackedWidget()
+        v.addWidget(self.pages, 1)
+        outer = v
+        speed = QWidget()
+        v = QVBoxLayout(speed)
+        v.setContentsMargins(0, 0, 0, 0)
+        self.pages.addWidget(speed)
+        self.buttons = ButtonsPanel(self.get_bind, edit_key, self.listening,
+                                    self.say)
+        self.buttons.changed.connect(self.update_callouts)
+        self.pages.addWidget(self.buttons)
 
         body = QHBoxLayout()
         self.canvas = MouseCanvas()
@@ -2078,6 +2965,7 @@ class DpiTab(QWidget):
         lab.setProperty("role", "section")
         right.addWidget(lab)
         self.current = QLabel("\u2014")
+        self.current.setMinimumWidth(10)
         self.current.setProperty("role", "big")
         f = self.current.font()
         f.setPointSize(f.pointSize() + 22)
@@ -2135,9 +3023,11 @@ class DpiTab(QWidget):
         h = QLabel("Your mouse's DPI buttons move left and right through "
                    "these. Click a step to switch to it, type a new number "
                    "to change it, or \u2715 to remove it.")
+        self.steps_hint = h
         h.setWordWrap(True)
         h.setProperty("role", "hint")
         v.addWidget(h)
+        v = outer
 
         self.status = QLabel()
         self.status.setWordWrap(True)
@@ -2169,27 +3059,77 @@ class DpiTab(QWidget):
         self.poll.stop()
 
     def _poll(self):
+        if self.hid:
+            try:
+                if self.hid.active_profile() != self.active:
+                    self.say("")
+                    self.load_mouse()   # the button underneath was pressed
+                    return
+            except OSError:
+                if MouseHid.find() != self.hid.path:
+                    self.refresh()      # unplugged, or plugged in again
+                return
+        elif self.had_hid and MouseHid.find():
+            self.refresh()
+            return
         cur = self.current_dpi()
         if cur != getattr(self, "_last_seen", None):
             self.show_current()
 
+    def show_page(self, i):
+        self.pages.setCurrentIndex(i)
+        self.page_tabs[i].setChecked(True)
+
+    def listening(self):
+        """Is the open keyd config set up to handle this mouse?"""
+        ids = self.get_ids()
+        return ids is None or MouseHid.usb_id in ids
+
+    def fn(self, button):
+        """What a button does on the profile in use (None if unknown)."""
+        try:
+            return self.hid.button(self.active, button) if self.hid else None
+        except OSError:
+            return None
+
     def update_callouts(self):
+        if self.hid:
+            self.buttons.update_notes()
+            info = {}
+            for zid, b, tip in (
+                    ("dpi_up", 0x6a, "Click to go faster now."),
+                    ("dpi_down", 0x60, "Click to go slower now."),
+                    ("clutch", 0x0f, "Click to change what it does.")):
+                raw = self.fn(b)
+                if raw is None:
+                    text = ""
+                elif fn_sends_key(raw):
+                    text = f"{fn_text(raw)}. {self.buttons.keyd_says(raw)}."
+                else:
+                    text = f"{fn_text(raw)}. Handled inside the mouse."
+                info[zid] = (MOUSE_BUTTONS[b], f"{text}  {tip}")
+            self.canvas.set_info(info)
+            self.show_facts()
+            return
+
         def what(key, fallback):
             act = self.get_bind(key)
             text = describe_action(act) if act else fallback
             return text if text.endswith(".") else text + "."
         self.canvas.set_info({
             "dpi_up": ("DPI up button",
-                       "Sends F22. " + what("f22", "Your shortcut makes it "
-                                            "go to the next faster step.")
+                       "If it sends F22: " + what(
+                           "f22", "your shortcut goes to the next faster "
+                                  "step.")
                        + "  Click to go faster now."),
             "dpi_down": ("DPI down button",
-                         "Sends F23. " + what("f23", "Your shortcut makes it "
-                                              "go to the next slower step.")
+                         "If it sends F23: " + what(
+                             "f23", "your shortcut goes to the next slower "
+                                    "step.")
                          + "  Click to go slower now."),
             "clutch": ("Clutch (thumb button on the side)",
-                       "Sends F24. " + what("f24", "Not remapped yet.")
-                       + "  Click to change what it does."),
+                       "If it sends F24: " + what("f24", "not remapped yet.")
+                       + "  Click to change what keyd does with it."),
         })
 
     def on_mouse_clicked(self, zid):
@@ -2197,9 +3137,112 @@ class DpiTab(QWidget):
             self.step("up")
         elif zid == "dpi_down":
             self.step("down")
+        elif zid == "clutch" and self.hid:
+            self.show_page(1)
+            self.buttons.show_profile(self.active)
+            self.buttons.set_mouse(self.hid, self.profiles, self.active)
+            self.buttons.edit(0x0f)
         elif zid == "clutch" and self.edit_key:
             self.edit_key("f24")
             self.update_callouts()
+
+    # ---- the mouse's own memory -------------------------------------------
+
+    def open_hid(self):
+        if self.hid:
+            self.hid.close()
+        self.hid = None
+        path = MouseHid.find()
+        if not path:
+            return "No supported mouse"
+        try:
+            self.hid = MouseHid(path)
+            self.hid.active_profile()
+            self.had_hid = True
+            return ""
+        except OSError as exc:
+            if self.hid:
+                self.hid.close()
+            self.hid = None
+            return str(exc)
+
+    def load_mouse(self):
+        """Read everything about the profile in use and show it."""
+        self.profiles = []
+        self.active = None
+        if self.hid:
+            try:
+                self.active = self.hid.active_profile()
+                self.profiles = self.hid.profiles()
+                self.stage_list = self.hid.stages(self.active) \
+                    or load_stages()
+                self.firmware = self.hid.firmware()
+                self.rate = self.hid.poll_rate()
+            except OSError as exc:
+                self.say(f"Couldn't read the mouse: {exc}", error=True)
+        else:
+            self.stage_list = load_stages()
+        on = self.active is not None
+        self.info.setVisible(on)
+        self.page_tabs[1].setVisible(on)
+        if not on:
+            self.show_page(0)
+        self.steps_hint.setText(
+            (f"These steps are saved on the mouse, in profile {self.active} "
+             "(up to 5). " if on else "")
+            + "The DPI buttons move left and right through them. Click a "
+            "step to switch to it, type a new number to change it, or "
+            "\u2715 to remove it.")
+        self.buttons.set_mouse(self.hid if on else None, self.profiles,
+                               self.active)
+        self.banner.setVisible(on and self.active != 1)
+        if on and self.active != 1:
+            self.banner.setText(
+                f"<b>Your mouse is on profile {self.active} "
+                f"({PROFILE_COLOR.get(self.active, '?')}).</b> Polychromatic "
+                "and OpenRazer only change profile 1, so what you set there "
+                "won't show up. Press the button underneath the mouse until "
+                "this message goes away. Everything on this page still "
+                "works.")
+        self.show_current()
+        self.update_callouts()
+
+    def show_facts(self):
+        if self.active is None:
+            return
+        f = self.facts
+        f["profile"].setText(f"{self.active} "
+                             f"({PROFILE_COLOR.get(self.active, '?')}) of "
+                             f"{len(self.profiles)}")
+        cur = getattr(self, "_last_seen", None)
+        f["speed"].setText(f"{cur} DPI" if cur else "\u2014")
+        f["rate"].setText(f"{self.rate} Hz" if self.rate else "\u2014")
+        ok, bad = "color: #44d62c;", "color: #f0b35a;"
+        f["poly"].setText("Works here" if self.active == 1
+                          else "Needs profile 1")
+        f["poly"].setStyleSheet(ok if self.active == 1 else bad)
+        # a button whose key switches to a keyd layer while held
+        found = None
+        for b, raw in (self.buttons.binds.items()
+                       if self.buttons.profile == self.active else
+                       ((b, self.fn(b)) for b in MOUSE_BUTTONS)):
+            key = fn_key(raw) if raw else None
+            act = self.get_bind(key) if key else None
+            if act and re.match(r"(layer|toggle|oneshot)\(", act):
+                found = (b, key)
+                break
+        if found and self.listening():
+            f["shift"].setText(f"On ({found[1].upper()})")
+            f["shift"].setToolTip(MOUSE_BUTTONS[found[0]])
+            f["shift"].setStyleSheet(ok)
+        else:
+            f["shift"].setText("Not set up")
+            f["shift"].setToolTip(
+                "Make a button send F24 on the Buttons page, and add  "
+                "f24 = layer(hypershift)  to a config that includes this "
+                "mouse.")
+            f["shift"].setStyleSheet(bad)
+        f["fw"].setText(self.firmware)
 
     # ---- device handling ------------------------------------------------
 
@@ -2214,33 +3257,41 @@ class DpiTab(QWidget):
             self.script_note.setText(
                 "The razer-dpi command isn't installed, so your mouse's DPI "
                 "buttons can't use these steps yet (this page still works).")
-        try:
-            from openrazer.client import DeviceManager
-        except ImportError:
-            self.say("OpenRazer's Python bindings aren't installed "
-                     "(package: python-openrazer).", error=True)
-            self.show_current()
-            return
-        try:
-            manager = DeviceManager()
-            self.devs = [d for d in manager.devices
-                         if d.type == "mouse" and d.has("dpi")]
-        except Exception as exc:
-            self.say(f"Can't reach the OpenRazer service: {exc}\n"
-                     "Check:  systemctl --user status openrazer-daemon",
-                     error=True)
-            self.show_current()
-            return
+        why = self.open_hid()
+        if self.hid:
+            self.devs = [self.hid]
+            self.say("")
+        else:
+            self.find_openrazer(why)
         self.dev_combo.blockSignals(True)
         for d in self.devs:
             self.dev_combo.addItem(d.name)
         self.dev_combo.blockSignals(False)
+        self.load_mouse()
+
+    def find_openrazer(self, why):
+        """Other Razer mice: DPI only, through the OpenRazer service."""
+        try:
+            from openrazer.client import DeviceManager
+            self.devs = [d for d in DeviceManager().devices
+                         if d.type == "mouse" and d.has("dpi")]
+        except ImportError:
+            self.say("OpenRazer's Python bindings aren't installed "
+                     "(package: python-openrazer).", error=True)
+            return
+        except Exception as exc:
+            self.say(f"Can't reach the OpenRazer service: {exc}\n"
+                     "Check:  systemctl --user status openrazer-daemon",
+                     error=True)
+            return
         if not self.devs:
             self.say("No Razer mouse with DPI control was found. Is it "
                      "plugged in?", error=True)
+        elif MouseHid.find():
+            self.say("Profiles and buttons can't be shown because the mouse "
+                     f"couldn't be opened directly: {why}", error=True)
         else:
             self.say("")
-        self.show_current()
 
     def dev(self):
         i = self.dev_combo.currentIndex()
@@ -2257,10 +3308,14 @@ class DpiTab(QWidget):
 
     def current_dpi(self):
         d = self.dev()
-        try:
-            return int(d.dpi[0]) if d else None
-        except Exception:
-            return None
+        for _try in range(4 if d else 0):
+            try:
+                n = int(d.dpi[0])
+            except Exception:
+                return None
+            if n:               # OpenRazer sometimes answers 0 by mistake
+                return n
+        return None
 
     def show_current(self, *_):
         cur = self.current_dpi()
@@ -2277,6 +3332,10 @@ class DpiTab(QWidget):
         self.slider.blockSignals(False)
         self.slider_label.setText(f"{self._snap(self.slider.value())} DPI")
         self.rebuild_cards()
+        self.show_facts()
+
+    def max_steps(self):
+        return MouseHid.MAX_STAGES if self.hid else self.MAX_STEPS
 
     def rebuild_cards(self):
         while self.cards_row.count():
@@ -2296,7 +3355,7 @@ class DpiTab(QWidget):
             self.cards_row.addWidget(card)
         add = QPushButton("+  Add a step")
         add.setMinimumHeight(56)
-        add.setEnabled(len(st) < self.MAX_STEPS)
+        add.setEnabled(len(st) < self.max_steps())
         add.clicked.connect(lambda: self.add_step(None))
         self.cards_row.addWidget(add)
         self.cards_row.addStretch(1)
@@ -2310,7 +3369,14 @@ class DpiTab(QWidget):
             return
         try:
             d.dpi = (n, n)
-            self.say(f"Pointer speed set to {n} DPI.")
+            now = self.current_dpi()
+            if now != n:
+                self.say(f"The mouse didn't change: asked for {n} DPI, it "
+                         f"still says {now}.", error=True)
+            else:
+                self.say(f"Pointer speed set to {n} DPI."
+                         + (" (Until you unplug it or switch profile.)"
+                            if self.hid else ""))
         except Exception as exc:
             self.say(f"Couldn't change the DPI: {exc}", error=True)
         self.show_current()
@@ -2332,9 +3398,12 @@ class DpiTab(QWidget):
     def _store(self, stages, msg):
         stages = sorted(set(stages))
         try:
-            save_stages(stages)
+            if self.hid:
+                self.hid.set_stages(self.active, stages)
+            save_stages(stages)     # razer-dpi's list
         except OSError as exc:
             self.say(f"Couldn't save the steps: {exc}", error=True)
+            self.rebuild_cards()
             return
         self.stage_list = stages
         self.say(msg)
@@ -2359,8 +3428,8 @@ class DpiTab(QWidget):
 
     def add_step(self, value):
         st = list(self.stages())
-        if len(st) >= self.MAX_STEPS:
-            self.say(f"You can have up to {self.MAX_STEPS} steps.",
+        if len(st) >= self.max_steps():
+            self.say(f"You can have up to {self.max_steps()} steps.",
                      error=True)
             return
         lim = self.limit() or 26000
@@ -2717,7 +3786,8 @@ class MainWindow(QMainWindow):
         self.raw.textChanged.connect(self._raw_changed)
         self.tabs.addTab(self.raw, "Raw text")
         self.dpi_tab = DpiTab(get_bind=self.main_bind,
-                              edit_key=self.edit_main_key)
+                              edit_key=self.edit_main_key,
+                              get_ids=lambda: allowed_ids(self.sections))
         self.tabs.addTab(self.dpi_tab, "Mouse DPI")
         self.tabs.currentChanged.connect(self.on_tab_changed)
 
